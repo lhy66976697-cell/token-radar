@@ -122,7 +122,7 @@ function run(): void {
   const v = payload.model.validation;
   process.stdout.write(
     `token-launch-radar: snapshot=${snapshot.as_of} (${c.total_snapshot} total: ${c.ranked_total} ranked [${c.watchlist_count} watchlist, ${c.early_count} early, ${c.ecosystem_count} ecosystem], ${c.excluded_no_token_count} excluded, ${c.live_token_total} live)\n` +
-      `token-launch-radar: fitted beta=${payload.model.beta}, ref_mult=${payload.model.global_mult_at_ref}x, 4F med|log10|=${v.cv4_median_log10_err} (LOOCV ${v.loocv_median_log10_err} vs baseline ${v.baseline_median_log10_err}), P10-P90 cov=${v.p10_p90_cv_coverage_pct}%, cohort 4F AUC=${v.cohort_cv4_auc}\n` +
+      `token-launch-radar: fitted beta=${payload.model.beta}, ref_mult=${payload.model.global_mult_at_ref}x, 4F med|log10|=${v.cv4_median_log10_err} (LOOCV ${v.loocv_median_log10_err} vs baseline ${v.baseline_median_log10_err}), P10-P90 cov=${v.p10_p90_cv_coverage_pct}%, cohort 4F AUC=${v.cohort_cv4_auc} (5x4F ${v.cohort_rep5x4_auc}, grp ${v.cohort_group5x4_auc})\n` +
       `token-launch-radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} images), dossier.json (${dossierBytes.length} bytes)\n`,
   );
 }

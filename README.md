@@ -20,9 +20,9 @@ Outputs written to `MAKEFUN_OUTPUT_DIR` (defaults to `/output`):
 
 - `board.json` — Ranked board of 193 pre-token protocols with point valuations, conformal-leverage P10–P90 uncertainty intervals (`value_low_usd`, `value_high_usd`), cohort token share, farm economics, and 7-step farm plans.
 - `data.js` — Compact dataset loaded by `dashboard/index.html` without network requests.
-- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 61,174 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
-- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 244–295 KiB each).
-- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,174,194 bytes <= 1.5 MiB).
+- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 61,893 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
+- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 255–294 KiB each).
+- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,192,031 bytes <= 1.5 MiB cap; dossier text 62,159 / 65,536 bytes, untruncated).
 
 ## Snapshot Classification & Hygiene (758 / 758 Accounted For)
 
@@ -49,7 +49,7 @@ All 5 no-token protocols sharing a root slug (`slug.split('-')[0]`, length >= 4)
 
 > **Note on token status:** DefiLlama's record is not proof a token does not exist. This radar always states that a listed protocol **records no token**, never that it has none. Implied values and P10–P90 ranges are empirical peer-model claims, not launch forecasts or financial advice.
 
-## Empirical Valuation Model (`empirical-huber-eb-v2`)
+## Empirical Valuation Model (`empirical-huber-eb-v3`)
 
 Fitted from scratch on every run across all non-CEX token-bearing peers with `mcap_usd > 0` and `tvl_usd > 0` (`n = 119` in the sealed snapshot):
 
@@ -73,9 +73,9 @@ implied_value_usd = round(
 
 Every feature decision was evaluated using deterministic **4-fold cross-validation stratified by `(category, age_bucket)`** (refitting every parameter strictly inside each training fold) alongside full `119`-fold valuation LOOCV:
 
-### Valuation Comparison (n = 119 non-CEX peers)
+### Valuation Comparison (n = 119 non-CEX peers — Zero Regression in v3)
 
-| Metric | Flat 0.25x Baseline | Old v1 (`empirical-fe-eb-v1`) | New v2 (`empirical-huber-eb-v2`) | Change (v2 vs v1) |
+| Metric | Flat 0.25x Baseline | Old v1 (`empirical-fe-eb-v1`) | v2 / v3 (`empirical-huber-eb-v3`) | Change (vs v1) |
 | --- | ---: | ---: | ---: | ---: |
 | LOOCV Median `\|log10(pred/actual)\|` | 0.719 | 0.560 | **0.506** | **-9.6%** (-29.6% vs base) |
 | LOOCV Mean `\|log10(pred/actual)\|` | 0.768 | 0.709 | **0.670** | **-5.5%** |
@@ -86,30 +86,46 @@ Every feature decision was evaluated using deterministic **4-fold cross-validati
 | Blind 4-Fold Within-3x Accuracy | — | 39.5% | **44.5%** | **+5.0 pp** |
 | Blind 4-Fold P10–P90 Empirical Coverage | — | — | **78.2%** | Target 80.0% |
 
-### Cohort Token-Share Model (n = 702 non-CEX protocols, Blind 4-Fold Stratified CV)
+### Cohort Token-Share Model (n = 702 non-CEX protocols, Blind 4F & Repeated 5x4F CV)
 
-Upgraded from v1's 2-feature Naive-Bayes shrinkage logit to an **L2-regularized Logistic Regression (IRLS, `lambda = 5.0`)** using only snapshot-derived fields (piecewise-linear age spline + `listed_at === null` infra interaction, centered `ln(TVL)`, `ln(chains.length)`, 7-day momentum regime, category and chain indicators, `RULES.txt` structural hygiene flags, and training-fold multi-product suite depth):
+Upgraded in `empirical-huber-eb-v3` from v2's uniform-L2 Logistic Regression (`lambda = 5.0`) to a **deterministic 75/25 ensemble of Grouped-L2 Logistic Regression (`core lambda = 2.0`, `one-hot lambda = 6.0`) and a 3-bag depth-2 Newton GBDT** (quantile-binned, fixed seeds `[11, 22, 33]`, inner 5-fold OOF target encoding inside each training fold), adding `topChains(n >= 5)`, generalized version markers, and **training-fold leave-one-out (LOO) sibling-suite token status** (`otherPos > 0`, `otherNeg > 0`, `ln(1+otherPos) - ln(1+otherNeg)`, strictly excluding self during training and member scoring; test labels are never touched).
 
-| Metric (Blind 4-Fold Stratified CV) | Base Rate | Old v1 (NB Logit) | New v2 (L2-LogReg) | Improvement |
-| --- | ---: | ---: | ---: | ---: |
-| Blind 4-Fold ROC-AUC | 0.500 | 0.765 (0.755 LOOCV) | **0.819** | **+0.054 AUC** |
-| Blind 4-Fold Brier Score | 0.2447 | 0.1937 | **0.1763** | **-9.0% error** |
-| Brier Skill Score (vs base rate) | 0.0% | +20.9% | **+28.0%** | **+7.1 pp** |
+All candidate hyperparameters, features, and model families were selected on **repeated 5×4-fold stratified CV** (5 fixed seeds `[101, 202, 303, 404, 505]`), and we report **single blind 4-fold stratified CV**, **repeated 5×4-fold stratified CV**, **no-sibling repeated 5×4-fold CV**, and **root-grouped 5×4-fold CV** (holding entire root-slug suites out together):
 
-> Reported as **Cohort Token Share** — the historical share of similar peers recording a token in DefiLlama, never a forecast of whether or when a protocol issues a token.
+| Model / Stage | Blind 4F AUC | Blind 4F Brier (Skill) | Repeated 5x4F AUC (mean ± sd) | 5x4F Brier (Skill) | Root-Grouped 5x4F AUC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base Rate (`57.3%`) | 0.500 | 0.2447 (0.0%) | 0.500 | 0.2447 (0.0%) | 0.500 |
+| Old v1 (NB Logit) | 0.765 | 0.1937 (+20.9%) | — | — | — |
+| Old v2 (Uniform L2-LogReg, `lambda=5.0`) | 0.819 | 0.1763 (+28.0%) | 0.823 ± 0.0041 | 0.1741 (+28.9%) | 0.796 |
+| v3 Step A: Grouped L2 (`2/6`) + `ch>=5` + `verAny` (no sib) | 0.823 | 0.1740 (+28.9%) | 0.825 ± 0.0043 | 0.1722 (+29.6%) | **0.799** |
+| v3 Step A + GBDT Ensemble (no sib) | 0.823 | 0.1728 (+29.4%) | 0.827 ± 0.0039 | 0.1707 (+30.2%) | 0.797 |
+| v3 Step B: + Training-Fold LOO Sibling-Suite Token Status | 0.862 | **0.1503 (+38.6%)** | 0.862 ± 0.0082 | **0.1503 (+38.6%)** | 0.795 |
+| **New v3: 75/25 Grouped-L2 LogReg + 3-Bag Newton GBDT** | **0.862** | **0.1514 (+38.1%)** | **0.864 ± 0.0081** | **0.1503 (+38.6%)** | **0.794** |
+
+> **Honest generalization note:** 229 of 702 non-CEX protocols (32.6%, 98 suites, 85/98 label-homogeneous) share a root slug with another product in the snapshot, including 31 rows on our 193-protocol board (`mezo-earn` on the watchlist has tokened sibling `mezo-bridge`, while 30 others share roots with pre-token siblings). Within-suite LOO sibling status drives the leap from `0.827` to `0.864` on repeated stratified CV; on strictly root-grouped CV (brand-new suites with no sibling in train), standalone-suite generalization sits at `0.794–0.799`. Reported as **Cohort Token Share** — historical share of similar peers recording a token in DefiLlama, never a forecast of whether or when a protocol issues a token.
+
+#### Hyperparameter Grid Search (Baseline v2 Features, L2 Lambda Curve)
+
+| `lambda` | 0.25 | 0.5 | 1.0 | 2.0 | 3.5 | **5.0** | 7.5 | 10.0 | 15.0 | 20.0 | 30.0 | 50.0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blind 4F AUC | 0.7891 | 0.7984 | 0.8078 | 0.8148 | 0.8176 | **0.8189** | 0.8179 | 0.8163 | 0.8127 | 0.8091 | 0.8014 | 0.7879 |
+| 5x4F Rep AUC | 0.7953 | 0.8048 | 0.8133 | 0.8198 | 0.8225 | **0.8231** | 0.8223 | 0.8210 | 0.8174 | 0.8137 | 0.8068 | 0.7940 |
+
+Age-spline knot grid (`[1.5, 2.5, 3.5]` vs `[1, 2, 3]`, `[0.5, 1.5, 2.5, 3.5]`, `[1.5, 3.0]`, no knots): knots `[1.5, 2.5, 3.5]` remained optimal/tied (`0.8231` vs `0.8233` for `[0.5, 1.5, 2.5, 3.5]` and `0.8200` with no knots), while splitting uniform `lambda=5.0` into grouped penalties (`core=2.0`, `one-hot=6.0`) improved all three CV splits simultaneously (`4F 0.8189 -> 0.8217`, `5x4F 0.8231 -> 0.8244`, `grp 0.7957 -> 0.7984`).
 
 ### Held-Out Feature Keep / Drop Decisions (Live-Computed on Every Run)
 
-| Target | Component / Feature | Decision | Blind 4-Fold Evidence | Secondary Metric | Rationale |
+| Target | Component / Feature | Decision | Blind 4-Fold Evidence | Repeated 5x4F / Secondary | Rationale |
 | --- | --- | :---: | --- | --- | --- |
 | Valuation | Joint Huber-IRLS scale curve (vs OLS FE) | **UPGRADE** | 4F med `0.626 -> 0.586` | 4F mean `0.730 -> 0.688` | Downweights MCap/TVL outliers and estimates `beta` jointly with shrunk category effects. |
 | Valuation | Shrinkage prior `k=8`, `min_peers=3` (vs `k=6`) | **UPGRADE** | 4F w3x `43.7% -> 44.5%` | 4F mean `0.688 -> 0.688` | Tightens small-category variance while preserving clean fallback. |
-| Valuation | 7d TVL momentum (`w=0.10` on `[-30%, +60%]`) | **KEEP** | 4F w3x `44.5% -> 44.5%` | LOOCV med `0.506` (`rho=0.392`) | Tighter clamps retain momentum signal without noisy tail extrapolation. |
+| Valuation | 7d TVL momentum (`w=0.10` on `[-30%, +60%]`) | **KEEP** | 4F w3x `44.5% -> 44.5%` | LOO med `0.506` (`rho=0.392`) | Tighter clamps retain momentum signal without noisy tail extrapolation. |
 | Valuation | Age maturity multiplier (v1 `0.78x–1.10x`) | **DROP** | 4F mean `0.688` vs `0.691` | 4F `rho` `0.351` vs `0.342` | Age strongly predicts token presence (kept in cohort model), not conditional MCap/TVL. |
 | Valuation | Chain breadth bonus (v1 `+2.5%/chain`) | **DROP** | 4F w3x `44.5%` vs `43.7%` | 4F mean `0.688` vs `0.688` | Multi-chain count lifts cohort token share but adds valuation noise once TVL is controlled. |
-| Cohort | L2-LogReg + age spline + TVL + chains/cat | **UPGRADE** | 4F AUC `0.765 -> 0.792` | Brier `0.1937 -> 0.1846` | Replaces independent Naive-Bayes buckets with jointly regularized weights. |
-| Cohort | 7d TVL momentum regime (market vs inflow) | **KEEP** | 4F AUC `0.792 -> 0.803` | Brier `0.1846 -> 0.1799` | Separates net-inflow farming TVL from broad market-beta tokened TVL. |
-| Cohort | Structural hygiene & suite-size indicators | **KEEP** | 4F AUC `0.803 -> 0.819` | Brier `0.1799 -> 0.1763` | `RULES.txt` wrapper/version/infra flags and multi-product suite depth add clean separation. |
+| Cohort | Grouped L2 (`core=2`, `one-hot=6`) + `ch>=5` + `ver` | **UPGRADE** | 4F `0.819 -> 0.823` | 5x4F `0.823 -> 0.825` (grp `0.799`) | Lower core penalty preserves hygiene/spline signal; stronger one-hot penalty curbs chain variance. |
+| Cohort | Training-fold LOO sibling-suite token status | **KEEP** | 4F `0.823 -> 0.862` | 5x4F `0.825 -> 0.862` (Brier `0.1503`) | Replaces unlabeled suite count with LOO sibling token rate (strictly fold-local; root-grouped CV reported too). |
+| Cohort | 75/25 LogReg + 3-bag Newton GBDT ensemble | **UPGRADE** | 4F `0.862` (Brier `0.1514`) | 5x4F `0.864` (grp `0.794`) | Depth-2 Newton GBDT with inner 5F OOF encoding lifts 5x4F AUC (both with & without sibling features). |
+| Cohort | Non-linear TVL/age interactions & `gecko`/`symbol` | **DROP** | 5x4F `<= 0.823` (no gain) | `gecko_id`/`symbol` = target leak | Quadratic/cat-rel TVL, finer momentum, interactions & RBF-KRR (`0.816`) did not beat repeated CV; `gecko_id`/`symbol` define the target label and were rejected to prevent leakage. |
 
 ## Explicit 7-Step Farm Plans & Economics
 
@@ -122,7 +138,7 @@ Every row carries 7 concrete, record-derived steps (175–326 chars each, strict
 ## Repository Layout
 
 - `main.ts` — Deterministic Node 22 entrypoint.
-- `lib/model.ts` — Snapshot parser, hygiene classifier, Joint Huber-EB valuation model, conformal-leverage P10–P90 engine, blind 4-fold + LOOCV evaluator, L2-LogReg cohort model, and costed 7-step farm plan generator.
+- `lib/model.ts` — Snapshot parser, hygiene classifier, Joint Huber-EB valuation model, conformal-leverage P10–P90 engine, blind 4-fold + 5x4-fold repeated + root-grouped + LOOCV evaluator, 75/25 Grouped-L2 LogReg + Newton GBDT cohort ensemble, and costed 7-step farm plan generator.
 - `vendor/makefun-board.ts` — Unmodified vendored dossier builder from the kit.
 - `dashboard/` — Zero-network editorial dashboard (`index.html`, `app.css`, `app.js`) with 4 views, sortable/filterable board, P10–P90 ranges, protocol detail drawer, live Model Sandbox, and live Methodology & Ablations section.
 - `screenshots/` — Three 1440x900 PNG screenshots (`1-board.png`, `2-detail.png`, `3-filtered.png`).

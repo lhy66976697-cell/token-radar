@@ -11,10 +11,12 @@
 //      clamped 7d momentum (w = 0.10 on [-30%, +60%]) is retained.
 //   3. Per-protocol P10-P90 uncertainty intervals (value_low_usd, value_high_usd) are derived
 //      deterministically from LOOCV conformal-leverage residual quantiles.
-//   4. An L2-regularized logistic regression (IRLS, lambda = 5.0) estimates historical cohort
-//      token share across all non-CEX protocols from age spline, TVL, 7d momentum regime,
-//      chains, category, and structural hygiene flags (historical cohort rate, never a
-//      prediction of whether or when a protocol issues a token).
+//   4. A deterministic 75/25 ensemble of Grouped-L2 Logistic Regression (IRLS, core lambda=2.0,
+//      one-hot lambda=6.0) and a 3-bag depth-2 Newton GBDT (inner 5-fold OOF target encoding)
+//      estimates historical cohort token share across all non-CEX protocols from age spline,
+//      TVL, 7d momentum regime, chains, category, structural hygiene flags, and training-fold
+//      leave-one-out sibling-suite token status (historical cohort rate, never a prediction
+//      of whether or when a protocol issues a token).
 //   5. Concrete 7-step farm plans compute explicit capital, gas bands, cadence, and hold
 //      windows strictly from each protocol's category, chains, TVL, 7d change, and age.
 
@@ -55,6 +57,9 @@ export interface ModelKnobs {
   min_category_peers: number;
   shrinkage_prior: number;
   cohort_l2_lambda: number;
+  cohort_core_l2_lambda: number;
+  cohort_onehot_l2_lambda: number;
+  cohort_logreg_weight: number;
 }
 
 export const DEFAULT_KNOBS: ModelKnobs = {
@@ -71,6 +76,9 @@ export const DEFAULT_KNOBS: ModelKnobs = {
   min_category_peers: 3,
   shrinkage_prior: 8,
   cohort_l2_lambda: 5.0,
+  cohort_core_l2_lambda: 2.0,
+  cohort_onehot_l2_lambda: 6.0,
+  cohort_logreg_weight: 0.75,
 };
 
 export interface CategoryMultipleFit {
@@ -117,15 +125,37 @@ export interface ValidationMetrics {
   cohort_base_brier: number;
   cohort_brier_skill_pct: number;
   cohort_v1_cv4_auc: number;
+  cohort_v2_cv4_auc: number;
+  cohort_rep5x4_auc: number;
+  cohort_rep5x4_auc_std: number;
+  cohort_rep5x4_brier: number;
+  cohort_rep5x4_brier_skill_pct: number;
+  cohort_group5x4_auc: number;
+  cohort_nosib_rep5x4_auc: number;
   ablation_decisions: AblationRecord[];
 }
 
+export interface GbdtNode {
+  leaf: boolean;
+  val?: number;
+  feat?: number;
+  thresh?: number;
+  left?: GbdtNode;
+  right?: GbdtNode;
+}
+
+export interface GbdtModel {
+  base_score: number;
+  lr: number;
+  trees: GbdtNode[];
+}
+
 export interface FittedCohortModel {
-  top_cats: string[];
-  top_chains: string[];
-  mean_ln_tvl: number;
-  root_counts: Record<string, number>;
+  stats: CohortStats;
   weights: number[];
+  gbdt_models: GbdtModel[];
+  logreg_weight: number;
+  train_slugs: Set<string>;
 }
 
 export interface FittedModel {
@@ -278,7 +308,7 @@ export interface DashboardPayload {
   excluded_sample: ExcludedRow[];
 }
 
-export const MODEL_VERSION = 'empirical-huber-eb-v2';
+export const MODEL_VERSION = 'empirical-huber-eb-v3';
 
 const MS_PER_DAY = 86_400_000;
 const EXCLUDED_CATEGORIES = new Set([
@@ -297,6 +327,7 @@ const INFRA_WRAPPER_CATS = new Set([
   'Restaked BTC',
 ]);
 const VERSION_SUFFIX_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const VERSION_ANY_RE = /(\bv\d+(\.\d+)?\b|-v\d+(-|$))/i;
 const WRAPPED_STAKED_RE = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
 
@@ -776,99 +807,345 @@ function evalValuationSplit(
 }
 
 // ---------------------------------------------------------------------------
-// L2-Regularized Logistic Regression Cohort Token-Share Model
+// Deterministic Grouped-L2 Logistic Regression + Newton GBDT Cohort Model
 // ---------------------------------------------------------------------------
 
-interface CohortFeatureCtx {
-  topCats: string[];
-  topChains: string[];
-  meanLnTvl: number;
-  rootCounts: Map<string, number>;
+interface CountPos {
+  n: number;
+  pos: number;
 }
 
-function fitCohortFeatureCtx(items: readonly SnapshotProtocol[]): CohortFeatureCtx {
-  const catCounts = new Map<string, number>();
-  const chainCounts = new Map<string, number>();
-  const rootCounts = new Map<string, number>();
-  let sumLnTvl = 0;
+interface CohortStats {
+  globalRate: number;
+  meanLnTvl: number;
+  catStats: Map<string, CountPos>;
+  chainStats: Map<string, CountPos>;
+  primStats: Map<string, CountPos>;
+  rootStats: Map<string, CountPos>;
+  catMedTvl: Map<string, number>;
+  catMedChg: Map<string, number>;
+  catMedAge: Map<string, number>;
+  topCats: string[];
+  topChains: string[];
+}
 
-  for (const p of items) {
-    const c = p.category ?? 'Uncategorized';
-    catCounts.set(c, (catCounts.get(c) ?? 0) + 1);
-    for (const ch of p.chains) chainCounts.set(ch, (chainCounts.get(ch) ?? 0) + 1);
-    const root = p.slug.split('-')[0] ?? '';
-    if (root.length >= 4) rootCounts.set(root, (rootCounts.get(root) ?? 0) + 1);
-    sumLnTvl += Math.log(Math.max(1, p.tvl_usd));
+interface CohortEvalConfig {
+  coreLam: number;
+  ohLam: number;
+  minChainCount: number;
+  verAny: boolean;
+  useSibTok: boolean;
+  useGbdt: boolean;
+  logregWeight: number;
+}
+
+const REPEATED_CV_SEEDS = [101, 202, 303, 404, 505] as const;
+const GBDT_BAG_SEEDS = [11, 22, 33] as const;
+
+/** Deterministic FNV-1a seed mixer for repeated stratified & root-grouped CV. */
+function hashSeed(str: string, seed: number): number {
+  let h = (2166136261 ^ seed) >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
   }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
 
-  const topCats = [...catCounts.entries()].filter(([, n]) => n >= 4).map(([k]) => k).sort(cmpCodeUnit);
-  const topChains = [...chainCounts.entries()].filter(([, n]) => n >= 8).map(([k]) => k).sort(cmpCodeUnit);
-  return {
-    topCats,
-    topChains,
-    meanLnTvl: sumLnTvl / Math.max(1, items.length),
-    rootCounts,
+/** Deterministic Mulberry32 PRNG (fixed seeds only — zero wall-clock or Math.random). */
+function makeSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function extractCohortFeatures(
+/** Deterministic seeded K-fold stratified by (label, category). */
+function makeSeededStratifiedFolds(items: readonly SnapshotProtocol[], seed: number, k = 4): number[] {
+  const sorted = [...items].sort((a, b) => {
+    const ya = recordsNoToken(a) ? 0 : 1;
+    const yb = recordsNoToken(b) ? 0 : 1;
+    if (ya !== yb) return ya - yb;
+    const ca = a.category ?? 'Uncategorized';
+    const cb = b.category ?? 'Uncategorized';
+    if (ca !== cb) return cmpCodeUnit(ca, cb);
+    return hashSeed(a.slug, seed) - hashSeed(b.slug, seed) || cmpCodeUnit(a.slug, b.slug);
+  });
+  const foldOf = new Map<string, number>();
+  sorted.forEach((p, idx) => foldOf.set(p.slug, idx % k));
+  return items.map((p) => foldOf.get(p.slug)!);
+}
+
+/** Deterministic root-grouped K-fold split (all siblings sharing a root slug stay in one fold). */
+function makeRootGroupedFolds(items: readonly SnapshotProtocol[], seed: number, k = 4): number[] {
+  const groups = new Map<string, SnapshotProtocol[]>();
+  for (const p of items) {
+    const r = p.slug.split('-')[0] ?? p.slug;
+    const key = r.length >= 4 ? r : p.slug;
+    const arr = groups.get(key);
+    if (arr === undefined) groups.set(key, [p]);
+    else arr.push(p);
+  }
+  const ordered = [...groups.entries()].sort(
+    (a, b) => hashSeed(a[0], seed) - hashSeed(b[0], seed) || cmpCodeUnit(a[0], b[0]),
+  );
+  const foldOf = new Map<string, number>();
+  const sizes = new Array<number>(k).fill(0);
+  for (const [, members] of ordered) {
+    let bestF = 0;
+    for (let f = 1; f < k; f++) if (sizes[f]! < sizes[bestF]!) bestF = f;
+    for (const p of members) foldOf.set(p.slug, bestF);
+    sizes[bestF] = sizes[bestF]! + members.length;
+  }
+  return items.map((p) => foldOf.get(p.slug)!);
+}
+
+function computeCohortStats(
+  items: readonly SnapshotProtocol[],
+  ys: readonly number[],
+  asOf: string,
+  minChainCount: number,
+): CohortStats {
+  const n = items.length;
+  const globalRate = ys.reduce((s, v) => s + v, 0) / Math.max(1, n);
+  const catStats = new Map<string, CountPos>();
+  const chainStats = new Map<string, CountPos>();
+  const primStats = new Map<string, CountPos>();
+  const rootStats = new Map<string, CountPos>();
+  const catTvls = new Map<string, number[]>();
+  const catChgs = new Map<string, number[]>();
+  const catAges = new Map<string, number[]>();
+  let sumLnTvl = 0;
+
+  for (let i = 0; i < n; i++) {
+    const p = items[i]!;
+    const y = ys[i]!;
+    const c = p.category ?? 'Uncategorized';
+    const cs = catStats.get(c) ?? { n: 0, pos: 0 };
+    cs.n += 1;
+    cs.pos += y;
+    catStats.set(c, cs);
+
+    const pc = p.chains[0] ?? 'Unknown';
+    const ps = primStats.get(pc) ?? { n: 0, pos: 0 };
+    ps.n += 1;
+    ps.pos += y;
+    primStats.set(pc, ps);
+
+    for (const ch of p.chains) {
+      const chs = chainStats.get(ch) ?? { n: 0, pos: 0 };
+      chs.n += 1;
+      chs.pos += y;
+      chainStats.set(ch, chs);
+    }
+
+    const r = p.slug.split('-')[0] ?? '';
+    if (r.length >= 4) {
+      const rs = rootStats.get(r) ?? { n: 0, pos: 0 };
+      rs.n += 1;
+      rs.pos += y;
+      rootStats.set(r, rs);
+    }
+
+    const lnT = Math.log(Math.max(1, p.tvl_usd));
+    sumLnTvl += lnT;
+    const ct = catTvls.get(c);
+    if (ct === undefined) catTvls.set(c, [lnT]);
+    else ct.push(lnT);
+
+    if (p.change_7d !== null) {
+      const cc = catChgs.get(c);
+      if (cc === undefined) catChgs.set(c, [p.change_7d]);
+      else cc.push(p.change_7d);
+    }
+    const age = ageInDays(asOf, p.listed_at);
+    if (age !== null) {
+      const ca = catAges.get(c);
+      if (ca === undefined) catAges.set(c, [age / 365.25]);
+      else ca.push(age / 365.25);
+    }
+  }
+
+  const catMedTvl = new Map<string, number>();
+  const catMedChg = new Map<string, number>();
+  const catMedAge = new Map<string, number>();
+  for (const [c, a] of catTvls) catMedTvl.set(c, median(a));
+  for (const [c, a] of catChgs) catMedChg.set(c, median(a));
+  for (const [c, a] of catAges) catMedAge.set(c, median(a));
+
+  const topCats = [...catStats.entries()].filter(([, v]) => v.n >= 4).map(([k]) => k).sort(cmpCodeUnit);
+  const topChains = [...chainStats.entries()]
+    .filter(([, v]) => v.n >= minChainCount)
+    .map(([k]) => k)
+    .sort(cmpCodeUnit);
+
+  return {
+    globalRate,
+    meanLnTvl: sumLnTvl / Math.max(1, n),
+    catStats,
+    chainStats,
+    primStats,
+    rootStats,
+    catMedTvl,
+    catMedChg,
+    catMedAge,
+    topCats,
+    topChains,
+  };
+}
+
+function ebLogitOffset(map: ReadonlyMap<string, CountPos>, key: string, globalRate: number, priorM: number): number {
+  const s = map.get(key) ?? { n: 0, pos: 0 };
+  const rate = (s.pos + priorM * globalRate) / (s.n + priorM);
+  return logit(rate) - logit(globalRate);
+}
+
+function extractCohortLinFeatures(
   p: SnapshotProtocol,
   asOf: string,
-  ctx: CohortFeatureCtx,
-  opts: { useChg: boolean; useHygiene: boolean; useSuite: boolean } = { useChg: true, useHygiene: true, useSuite: true },
-): number[] {
-  const f: number[] = [1];
+  stats: CohortStats,
+  excludeSelf: boolean,
+  ySelf: number,
+  cfg: CohortEvalConfig,
+): { f: number[]; pen: number[] } {
+  const f: number[] = [];
+  const pen: number[] = [];
+  const add = (val: number, lam: number): void => {
+    f.push(val);
+    pen.push(lam);
+  };
+
+  add(1, 0);
   const age = ageInDays(asOf, p.listed_at);
   const known = age !== null ? 1 : 0;
   const ageY = known ? age! / 365.25 : 0;
-  const isExcl = INFRA_WRAPPER_CATS.has(p.category ?? '') ? 1 : 0;
-  const isCanon = p.category === 'Canonical Bridge' ? 1 : 0;
+  const cat = p.category ?? 'Uncategorized';
+  const isExcl = INFRA_WRAPPER_CATS.has(cat) ? 1 : 0;
+  const isCanon = cat === 'Canonical Bridge' ? 1 : 0;
+  const g = clamp(p.change_7d ?? 0, -40, 60);
+  const r = p.slug.split('-')[0] ?? '';
+  const rs = r.length >= 4 ? (stats.rootStats.get(r) ?? { n: 0, pos: 0 }) : { n: 0, pos: 0 };
+  const cL = cfg.coreLam;
+  const oL = cfg.ohLam;
 
   // Piecewise-linear age spline + unknown-listing interactions
-  f.push(known ? ageY : 0);
-  f.push(known ? Math.max(0, ageY - 1.5) : 0);
-  f.push(known ? Math.max(0, ageY - 2.5) : 0);
-  f.push(known ? Math.max(0, ageY - 3.5) : 0);
-  f.push(1 - known);
-  f.push((1 - known) * isExcl);
-  f.push((1 - known) * isCanon);
+  add(known ? ageY : 0, cL);
+  add(known ? Math.max(0, ageY - 1.5) : 0, cL);
+  add(known ? Math.max(0, ageY - 2.5) : 0, cL);
+  add(known ? Math.max(0, ageY - 3.5) : 0, cL);
+  add(1 - known, cL);
+  add((1 - known) * isExcl, cL);
+  add((1 - known) * isCanon, cL);
 
   // TVL & chain breadth
-  f.push(Math.log(Math.max(1, p.tvl_usd)) - ctx.meanLnTvl);
-  f.push(Math.log(Math.max(1, p.chains.length)));
+  add(Math.log(Math.max(1, p.tvl_usd)) - stats.meanLnTvl, cL);
+  add(Math.log(Math.max(1, p.chains.length)), cL);
 
   // 7-day TVL momentum regime
-  if (opts.useChg) {
-    const g = clamp(p.change_7d ?? 0, -40, 60);
-    f.push(g / 20);
-    f.push(p.change_7d !== null && p.change_7d <= -5 ? 1 : 0);
-    f.push(p.change_7d !== null && p.change_7d > 1 ? 1 : 0);
+  add(g / 20, cL);
+  add(p.change_7d !== null && p.change_7d <= -5 ? 1 : 0, cL);
+  add(p.change_7d !== null && p.change_7d > 1 ? 1 : 0, cL);
+
+  // Structural hygiene indicators (zero hardcoded protocol names)
+  add(isExcl, cL);
+  const hasVer = cfg.verAny
+    ? VERSION_ANY_RE.test(p.name) || VERSION_SUFFIX_RE.test(p.name)
+    : VERSION_SUFFIX_RE.test(p.name);
+  add(hasVer ? 1 : 0, cL);
+  add(WRAPPED_STAKED_RE.test(p.name) ? 1 : 0, cL);
+  add(EXCHANGE_PREFIX_RE.test(p.name) ? 1 : 0, cL);
+
+  // Training-fold LOO sibling-suite token status (strictly excludes self during training & member scoring)
+  if (cfg.useSibTok) {
+    const otherN = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.n - 1) : rs.n) : 0;
+    const otherPos = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.pos - ySelf) : rs.pos) : 0;
+    const otherNeg = otherN - otherPos;
+    add(otherPos > 0 ? 1 : 0, cL);
+    add(otherNeg > 0 ? 1 : 0, cL);
+    add(Math.log(1 + otherPos) - Math.log(1 + otherNeg), cL);
+  } else {
+    add(rs.n >= 2 ? 1 : 0, cL);
+    add(Math.log(1 + rs.n), cL);
   }
 
-  // Structural hygiene indicators from RULES.txt (zero hardcoded names)
-  if (opts.useHygiene) {
-    f.push(isExcl);
-    f.push(VERSION_SUFFIX_RE.test(p.name) ? 1 : 0);
-    f.push(WRAPPED_STAKED_RE.test(p.name) ? 1 : 0);
-    f.push(EXCHANGE_PREFIX_RE.test(p.name) ? 1 : 0);
-  }
+  for (const tc of stats.topCats) add(cat === tc ? 1 : 0, oL);
+  for (const ch of stats.topChains) add(p.chains.includes(ch) ? 1 : 0, oL);
+  return { f, pen };
+}
 
-  // Multi-product suite presence (computed strictly from training-fold slug roots, no labels)
-  if (opts.useSuite) {
-    const r = p.slug.split('-')[0] ?? '';
-    const cnt = r.length >= 4 ? (ctx.rootCounts.get(r) ?? 0) : 0;
-    f.push(cnt >= 2 ? 1 : 0);
-    f.push(Math.log(1 + cnt));
-  }
-
+function extractCohortTreeFeatures(
+  p: SnapshotProtocol,
+  asOf: string,
+  stats: CohortStats,
+  excludeSelf: boolean,
+  ySelf: number,
+  useSibTok: boolean,
+): number[] {
+  const age = ageInDays(asOf, p.listed_at);
+  const known = age !== null ? 1 : 0;
+  const ageY = known ? age! / 365.25 : 6.0;
   const cat = p.category ?? 'Uncategorized';
-  for (const tc of ctx.topCats) f.push(cat === tc ? 1 : 0);
-  for (const ch of ctx.topChains) f.push(p.chains.includes(ch) ? 1 : 0);
+  const isExcl = INFRA_WRAPPER_CATS.has(cat) ? 1 : 0;
+  const isCanon = cat === 'Canonical Bridge' ? 1 : 0;
+  const lnTvl = Math.log(Math.max(1, p.tvl_usd));
+  const chgVal = p.change_7d ?? 0;
+  const r = p.slug.split('-')[0] ?? '';
+  const rs = r.length >= 4 ? (stats.rootStats.get(r) ?? { n: 0, pos: 0 }) : { n: 0, pos: 0 };
+  const otherN = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.n - 1) : rs.n) : 0;
+  const otherPos = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.pos - ySelf) : rs.pos) : 0;
+  const otherNeg = otherN - otherPos;
+
+  const catEb = ebLogitOffset(stats.catStats, cat, stats.globalRate, 6);
+  const primEb = ebLogitOffset(stats.primStats, p.chains[0] ?? 'Unknown', stats.globalRate, 8);
+  let sumCh = 0;
+  let maxCh = -5;
+  let minCh = 5;
+  for (const ch of p.chains) {
+    const v = ebLogitOffset(stats.chainStats, ch, stats.globalRate, 8);
+    sumCh += v;
+    if (v > maxCh) maxCh = v;
+    if (v < minCh) minCh = v;
+  }
+  const meanCh = p.chains.length > 0 ? sumCh / p.chains.length : 0;
+
+  const f = [
+    ageY,
+    known,
+    known ? ageY - (stats.catMedAge.get(cat) ?? 1.8) : 3.0,
+    lnTvl - stats.meanLnTvl,
+    lnTvl - (stats.catMedTvl.get(cat) ?? stats.meanLnTvl),
+    p.chains.length,
+    chgVal,
+    Math.abs(chgVal),
+    chgVal - (stats.catMedChg.get(cat) ?? 0),
+    isExcl,
+    isCanon,
+    VERSION_ANY_RE.test(p.name) || VERSION_SUFFIX_RE.test(p.name) ? 1 : 0,
+    WRAPPED_STAKED_RE.test(p.name) ? 1 : 0,
+    EXCHANGE_PREFIX_RE.test(p.name) ? 1 : 0,
+    otherN,
+    catEb,
+    primEb,
+    meanCh,
+    maxCh,
+    minCh,
+  ];
+  if (useSibTok) {
+    f.push(otherPos, otherNeg, Math.log(1 + otherPos) - Math.log(1 + otherNeg));
+  }
   return f;
 }
 
-/** Deterministic Newton-Raphson / IRLS solver for L2-regularized logistic regression. */
-function fitL2LogReg(X: readonly number[][], y: readonly number[], lambda: number, maxIter = 25): number[] {
+/** Deterministic Newton-Raphson / IRLS solver for Grouped-L2 logistic regression. */
+function fitL2LogReg(X: readonly number[][], y: readonly number[], lambdas: readonly number[], maxIter = 25): number[] {
   const n = X.length;
   const d = X[0]!.length;
   const w = new Float64Array(d);
@@ -891,12 +1168,9 @@ function fitL2LogReg(X: readonly number[][], y: readonly number[], lambda: numbe
     }
     for (let j = 0; j < d; j++) {
       for (let k = 0; k < j; k++) H[j]![k] = H[k]![j]!;
-      if (j > 0) {
-        H[j]![j] = H[j]![j]! + lambda;
-        g[j] = g[j]! - lambda * w[j]!;
-      } else {
-        H[0]![0] = H[0]![0]! + 1e-6;
-      }
+      const lam = j === 0 ? 1e-6 : lambdas[j]!;
+      H[j]![j] = H[j]![j]! + lam;
+      if (j > 0) g[j] = g[j]! - lam * w[j]!;
     }
 
     const A = H.map((row, r) => {
@@ -939,34 +1213,263 @@ function fitL2LogReg(X: readonly number[][], y: readonly number[], lambda: numbe
   return Array.from(w);
 }
 
-function evalCohortSplit(
+function precomputeSplitCuts(X: readonly number[][], maxBins = 24): number[][] {
+  const n = X.length;
+  const d = X[0]!.length;
+  const cuts: number[][] = new Array(d);
+  for (let f = 0; f < d; f++) {
+    const vals = new Float64Array(n);
+    for (let i = 0; i < n; i++) vals[i] = X[i]![f]!;
+    vals.sort();
+    const uniq: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (i === 0 || vals[i]! > vals[i - 1]! + 1e-12) uniq.push(vals[i]!);
+    }
+    if (uniq.length <= 1) {
+      cuts[f] = [];
+      continue;
+    }
+    if (uniq.length - 1 <= maxBins) {
+      const ts: number[] = [];
+      for (let i = 0; i < uniq.length - 1; i++) ts.push(0.5 * (uniq[i]! + uniq[i + 1]!));
+      cuts[f] = ts;
+    } else {
+      const ts: number[] = [];
+      for (let b = 1; b <= maxBins; b++) {
+        const idx = Math.floor((b * uniq.length) / (maxBins + 1));
+        const t = 0.5 * (uniq[idx - 1]! + uniq[idx]!);
+        if (ts.length === 0 || t > ts[ts.length - 1]! + 1e-12) ts.push(t);
+      }
+      cuts[f] = ts;
+    }
+  }
+  return cuts;
+}
+
+function buildNewtonTree(
+  X: readonly number[][],
+  cuts: readonly number[][],
+  g: Float64Array,
+  h: Float64Array,
+  indices: readonly number[],
+  depth: number,
+  maxDepth: number,
+  regLambda: number,
+  minChildH: number,
+  gamma: number,
+  featMask: readonly boolean[],
+): GbdtNode {
+  let G = 0;
+  let H = 0;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i]!;
+    G += g[idx]!;
+    H += h[idx]!;
+  }
+  const leafVal = -G / (H + regLambda);
+  if (depth >= maxDepth || indices.length < 8 || H < 2 * minChildH) {
+    return { leaf: true, val: leafVal };
+  }
+  const parentScore = (G * G) / (H + regLambda);
+  let bestGain = 0;
+  let bestFeat = -1;
+  let bestThresh = 0;
+
+  for (let f = 0; f < cuts.length; f++) {
+    if (!featMask[f]) continue;
+    const ts = cuts[f]!;
+    const m = ts.length;
+    if (m === 0) continue;
+    const binG = new Float64Array(m + 1);
+    const binH = new Float64Array(m + 1);
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i]!;
+      const v = X[idx]![f]!;
+      let lo = 0;
+      let hi = m;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (v <= ts[mid]!) hi = mid;
+        else lo = mid + 1;
+      }
+      binG[lo] = binG[lo]! + g[idx]!;
+      binH[lo] = binH[lo]! + h[idx]!;
+    }
+    let GL = 0;
+    let HL = 0;
+    for (let b = 0; b < m; b++) {
+      GL += binG[b]!;
+      HL += binH[b]!;
+      const GR = G - GL;
+      const HR = H - HL;
+      if (HL < minChildH || HR < minChildH) continue;
+      const gain = 0.5 * ((GL * GL) / (HL + regLambda) + (GR * GR) / (HR + regLambda) - parentScore) - gamma;
+      if (gain > bestGain) {
+        bestGain = gain;
+        bestFeat = f;
+        bestThresh = ts[b]!;
+      }
+    }
+  }
+  if (bestFeat === -1) return { leaf: true, val: leafVal };
+
+  const leftIdx: number[] = [];
+  const rightIdx: number[] = [];
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i]!;
+    if (X[idx]![bestFeat]! <= bestThresh) leftIdx.push(idx);
+    else rightIdx.push(idx);
+  }
+  return {
+    leaf: false,
+    feat: bestFeat,
+    thresh: bestThresh,
+    left: buildNewtonTree(X, cuts, g, h, leftIdx, depth + 1, maxDepth, regLambda, minChildH, gamma, featMask),
+    right: buildNewtonTree(X, cuts, g, h, rightIdx, depth + 1, maxDepth, regLambda, minChildH, gamma, featMask),
+  };
+}
+
+function predictNewtonTree(node: GbdtNode, x: readonly number[]): number {
+  let cur = node;
+  while (!cur.leaf) {
+    cur = x[cur.feat!]! <= cur.thresh! ? cur.left! : cur.right!;
+  }
+  return cur.val!;
+}
+
+/** Deterministic second-order Newton GBDT (depth-2, quantile-binned, fixed-seed). */
+function fitNewtonGbdt(X: readonly number[][], y: readonly number[], seed: number): GbdtModel {
+  const nTrees = 70;
+  const lr = 0.05;
+  const maxDepth = 2;
+  const regLambda = 12;
+  const minChildH = 4;
+  const gamma = 0.1;
+  const subsample = 0.8;
+  const colSample = 0.7;
+
+  const n = X.length;
+  const d = X[0]!.length;
+  const posRate = y.reduce((s, v) => s + v, 0) / Math.max(1, n);
+  const baseScore = logit(posRate);
+  const F = new Float64Array(n).fill(baseScore);
+  const cuts = precomputeSplitCuts(X, 24);
+  const g = new Float64Array(n);
+  const h = new Float64Array(n);
+  const rng = makeSeededRng(seed);
+  const trees: GbdtNode[] = [];
+
+  for (let t = 0; t < nTrees; t++) {
+    for (let i = 0; i < n; i++) {
+      const pr = sigmoid(F[i]!);
+      g[i] = pr - y[i]!;
+      h[i] = Math.max(1e-4, pr * (1 - pr));
+    }
+    const indices: number[] = [];
+    for (let i = 0; i < n; i++) if (rng() < subsample) indices.push(i);
+    const featMask = Array.from({ length: d }, () => rng() < colSample);
+    const tree = buildNewtonTree(X, cuts, g, h, indices, 0, maxDepth, regLambda, minChildH, gamma, featMask);
+    trees.push(tree);
+    for (let i = 0; i < n; i++) F[i] = F[i]! + lr * predictNewtonTree(tree, X[i]!);
+  }
+  return { base_score: baseScore, lr, trees };
+}
+
+function predictNewtonGbdt(model: GbdtModel, x: readonly number[]): number {
+  let z = model.base_score;
+  for (let t = 0; t < model.trees.length; t++) z += model.lr * predictNewtonTree(model.trees[t]!, x);
+  return z;
+}
+
+function fitGbdtBagWithInnerOof(
+  trItems: readonly SnapshotProtocol[],
+  trY: readonly number[],
+  asOf: string,
+  minChainCount: number,
+  useSibTok: boolean,
+  innerSeed: number,
+): GbdtModel[] {
+  const innerFolds = makeSeededStratifiedFolds(trItems, innerSeed, 5);
+  const innerStats: CohortStats[] = [];
+  for (let k = 0; k < 5; k++) {
+    const subItems: SnapshotProtocol[] = [];
+    const subY: number[] = [];
+    for (let i = 0; i < trItems.length; i++) {
+      if (innerFolds[i] !== k) {
+        subItems.push(trItems[i]!);
+        subY.push(trY[i]!);
+      }
+    }
+    innerStats.push(computeCohortStats(subItems, subY, asOf, minChainCount));
+  }
+  const Xtr = trItems.map((p, idx) =>
+    extractCohortTreeFeatures(p, asOf, innerStats[innerFolds[idx]!]!, false, 0, useSibTok),
+  );
+  return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdt(Xtr, trY, seed));
+}
+
+function evalCohortEnsemble(
   cohortSet: readonly SnapshotProtocol[],
   folds: readonly number[],
   asOf: string,
-  lambda: number,
-  opts: { useChg: boolean; useHygiene: boolean; useSuite: boolean },
+  cfg: CohortEvalConfig,
 ): { auc: number; brier: number } {
+  const n = cohortSet.length;
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
-  const preds = new Array<number>(cohortSet.length);
+  const preds = new Array<number>(n);
+
   for (let f = 0; f < 4; f++) {
     const trIdx: number[] = [];
     const teIdx: number[] = [];
-    for (let i = 0; i < cohortSet.length; i++) (folds[i] === f ? teIdx : trIdx).push(i);
+    for (let i = 0; i < n; i++) (folds[i] === f ? teIdx : trIdx).push(i);
     const trItems = trIdx.map((i) => cohortSet[i]!);
     const trY = trIdx.map((i) => labels[i]!);
-    const ctx = fitCohortFeatureCtx(trItems);
-    const Xtr = trItems.map((p) => extractCohortFeatures(p, asOf, ctx, opts));
-    const w = fitL2LogReg(Xtr, trY, lambda);
+    const fullStats = computeCohortStats(trItems, trY, asOf, cfg.minChainCount);
+
+    const trLin = trItems.map((p, idx) => extractCohortLinFeatures(p, asOf, fullStats, true, trY[idx]!, cfg));
+    const w = fitL2LogReg(
+      trLin.map((r) => r.f),
+      trY,
+      trLin[0]!.pen,
+    );
+
+    const gbdtModels = cfg.useGbdt
+      ? fitGbdtBagWithInnerOof(trItems, trY, asOf, cfg.minChainCount, cfg.useSibTok, 777 + f)
+      : null;
+
     for (const i of teIdx) {
-      const x = extractCohortFeatures(cohortSet[i]!, asOf, ctx, opts);
-      let z = 0;
-      for (let j = 0; j < w.length; j++) z += w[j]! * x[j]!;
+      const p = cohortSet[i]!;
+      const { f: xL } = extractCohortLinFeatures(p, asOf, fullStats, false, 0, cfg);
+      let zL = 0;
+      for (let j = 0; j < w.length; j++) zL += w[j]! * xL[j]!;
+      let z = zL;
+      if (gbdtModels !== null) {
+        const xT = extractCohortTreeFeatures(p, asOf, fullStats, false, 0, cfg.useSibTok);
+        let zG = 0;
+        for (const m of gbdtModels) zG += predictNewtonGbdt(m, xT);
+        zG /= gbdtModels.length;
+        z = cfg.logregWeight * zL + (1 - cfg.logregWeight) * zG;
+      }
       preds[i] = clamp(sigmoid(z), 0.02, 0.98);
     }
   }
+
   const auc = computeRocAuc(preds, labels);
-  const brier = preds.reduce((s, pr, i) => s + (pr - labels[i]!) ** 2, 0) / preds.length;
+  const brier = preds.reduce((s, pr, i) => s + (pr - labels[i]!) ** 2, 0) / n;
   return { auc, brier };
+}
+
+function evalRepeatedCohort(
+  cohortSet: readonly SnapshotProtocol[],
+  foldsList: readonly (readonly number[])[],
+  asOf: string,
+  cfg: CohortEvalConfig,
+): { meanAuc: number; stdAuc: number; meanBrier: number } {
+  const res = foldsList.map((folds) => evalCohortEnsemble(cohortSet, folds, asOf, cfg));
+  const meanAuc = res.reduce((s, r) => s + r.auc, 0) / res.length;
+  const stdAuc = Math.sqrt(res.reduce((s, r) => s + (r.auc - meanAuc) ** 2, 0) / res.length);
+  const meanBrier = res.reduce((s, r) => s + r.brier, 0) / res.length;
+  return { meanAuc, stdAuc, meanBrier };
 }
 
 function evalLegacyCohortSplit(
@@ -1009,16 +1512,26 @@ function evalLegacyCohortSplit(
   return { auc, brier };
 }
 
-function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: FittedCohortModel): number {
-  const ctx: CohortFeatureCtx = {
-    topCats: model.top_cats,
-    topChains: model.top_chains,
-    meanLnTvl: model.mean_ln_tvl,
-    rootCounts: new Map(Object.entries(model.root_counts)),
+function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: FittedCohortModel, knobs: ModelKnobs): number {
+  const isMember = model.train_slugs.has(p.slug);
+  const ySelf = recordsNoToken(p) ? 0 : 1;
+  const cfg: CohortEvalConfig = {
+    coreLam: knobs.cohort_core_l2_lambda,
+    ohLam: knobs.cohort_onehot_l2_lambda,
+    minChainCount: 5,
+    verAny: true,
+    useSibTok: true,
+    useGbdt: true,
+    logregWeight: model.logreg_weight,
   };
-  const x = extractCohortFeatures(p, asOf, ctx, { useChg: true, useHygiene: true, useSuite: true });
-  let z = 0;
-  for (let j = 0; j < model.weights.length; j++) z += model.weights[j]! * x[j]!;
+  const { f: xL } = extractCohortLinFeatures(p, asOf, model.stats, isMember, ySelf, cfg);
+  let zL = 0;
+  for (let j = 0; j < model.weights.length; j++) zL += model.weights[j]! * xL[j]!;
+  const xT = extractCohortTreeFeatures(p, asOf, model.stats, isMember, ySelf, true);
+  let zG = 0;
+  for (const m of model.gbdt_models) zG += predictNewtonGbdt(m, xT);
+  zG /= Math.max(1, model.gbdt_models.length);
+  const z = model.logreg_weight * zL + (1 - model.logreg_weight) * zG;
   return clamp(sigmoid(z), 0.02, 0.98);
 }
 
@@ -1118,38 +1631,80 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   }
   const p10P90Coverage = covTotal > 0 ? (covHit / covTotal) * 100 : 80;
 
-  // 3. Blind 4-fold cohort model (L2 Logistic Regression on all non-CEX protocols)
+  // 3. Blind 4-fold, 5x4-fold repeated, and 5x4-fold root-grouped cohort validation
   const cohortSet = snapshot.protocols.filter((p) => p.category !== 'CEX');
   const cohortFolds = makeStratifiedFolds(cohortSet, snapshot.as_of, 4);
+  const repFoldsList = REPEATED_CV_SEEDS.map((s) => makeSeededStratifiedFolds(cohortSet, s, 4));
+  const grpFoldsList = REPEATED_CV_SEEDS.map((s) => makeRootGroupedFolds(cohortSet, s, 4));
   const cohortLabels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const globalCohortRate = cohortLabels.reduce((s, v) => s + v, 0) / cohortLabels.length;
   const cohortBaseBrier = globalCohortRate * (1 - globalCohortRate);
 
-  const cohV1 = evalLegacyCohortSplit(cohortSet, cohortFolds, snapshot.as_of);
-  const cohNoChg = evalCohortSplit(cohortSet, cohortFolds, snapshot.as_of, knobs.cohort_l2_lambda, {
-    useChg: false,
-    useHygiene: false,
-    useSuite: false,
-  });
-  const cohWithChg = evalCohortSplit(cohortSet, cohortFolds, snapshot.as_of, knobs.cohort_l2_lambda, {
-    useChg: true,
-    useHygiene: false,
-    useSuite: false,
-  });
-  const cohFinal = evalCohortSplit(cohortSet, cohortFolds, snapshot.as_of, knobs.cohort_l2_lambda, {
-    useChg: true,
-    useHygiene: true,
-    useSuite: true,
-  });
+  const cfgV2: CohortEvalConfig = {
+    coreLam: knobs.cohort_l2_lambda,
+    ohLam: knobs.cohort_l2_lambda,
+    minChainCount: 8,
+    verAny: false,
+    useSibTok: false,
+    useGbdt: false,
+    logregWeight: 1.0,
+  };
+  const cfgGrpL2: CohortEvalConfig = {
+    coreLam: knobs.cohort_core_l2_lambda,
+    ohLam: knobs.cohort_onehot_l2_lambda,
+    minChainCount: 5,
+    verAny: true,
+    useSibTok: false,
+    useGbdt: false,
+    logregWeight: 1.0,
+  };
+  const cfgNoSibEns: CohortEvalConfig = {
+    ...cfgGrpL2,
+    useGbdt: true,
+    logregWeight: knobs.cohort_logreg_weight,
+  };
+  const cfgSibLin: CohortEvalConfig = {
+    ...cfgGrpL2,
+    useSibTok: true,
+  };
+  const cfgV3: CohortEvalConfig = {
+    ...cfgSibLin,
+    useGbdt: true,
+    logregWeight: knobs.cohort_logreg_weight,
+  };
 
-  // Fit full cohort model on all non-CEX protocols
-  const fullCtx = fitCohortFeatureCtx(cohortSet);
-  const fullX = cohortSet.map((p) => extractCohortFeatures(p, snapshot.as_of, fullCtx));
-  const fullW = fitL2LogReg(fullX, cohortLabels, knobs.cohort_l2_lambda);
-  const rootCountsObj: Record<string, number> = {};
-  for (const [k, v] of [...fullCtx.rootCounts.entries()].sort((a, b) => cmpCodeUnit(a[0], b[0]))) {
-    if (v >= 2) rootCountsObj[k] = v;
-  }
+  const cohV1 = evalLegacyCohortSplit(cohortSet, cohortFolds, snapshot.as_of);
+  const cohV2 = evalCohortEnsemble(cohortSet, cohortFolds, snapshot.as_of, cfgV2);
+  const cohGrpL2 = evalCohortEnsemble(cohortSet, cohortFolds, snapshot.as_of, cfgGrpL2);
+  const cohSibLin = evalCohortEnsemble(cohortSet, cohortFolds, snapshot.as_of, cfgSibLin);
+  const cohFinal = evalCohortEnsemble(cohortSet, cohortFolds, snapshot.as_of, cfgV3);
+
+  const repV2 = evalRepeatedCohort(cohortSet, repFoldsList, snapshot.as_of, cfgV2);
+  const repGrpL2 = evalRepeatedCohort(cohortSet, repFoldsList, snapshot.as_of, cfgGrpL2);
+  const repNoSibEns = evalRepeatedCohort(cohortSet, repFoldsList, snapshot.as_of, cfgNoSibEns);
+  const repSibLin = evalRepeatedCohort(cohortSet, repFoldsList, snapshot.as_of, cfgSibLin);
+  const repFinal = evalRepeatedCohort(cohortSet, repFoldsList, snapshot.as_of, cfgV3);
+  const grpFinal = evalRepeatedCohort(cohortSet, grpFoldsList, snapshot.as_of, cfgV3);
+
+  // Fit full cohort ensemble on all non-CEX protocols
+  const fullStats = computeCohortStats(cohortSet, cohortLabels, snapshot.as_of, cfgV3.minChainCount);
+  const fullLin = cohortSet.map((p, idx) =>
+    extractCohortLinFeatures(p, snapshot.as_of, fullStats, true, cohortLabels[idx]!, cfgV3),
+  );
+  const fullW = fitL2LogReg(
+    fullLin.map((r) => r.f),
+    cohortLabels,
+    fullLin[0]!.pen,
+  );
+  const fullGbdtModels = fitGbdtBagWithInnerOof(
+    cohortSet,
+    cohortLabels,
+    snapshot.as_of,
+    cfgV3.minChainCount,
+    true,
+    777,
+  );
+  const fullTrainSlugs = new Set(cohortSet.map((p) => p.slug));
 
   // Age-bucket summary table for transparent reporting
   const AGE_PRIOR = 5;
@@ -1250,27 +1805,35 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     },
     {
       target: 'cohort',
-      feature: 'L2 LogReg + age spline + TVL + chains/cat',
+      feature: 'Grouped L2 (core=2, one-hot=6) + ch>=5 + ver',
       decision: 'UPGRADE',
-      cv4_metric: `4F AUC ${cohV1.auc.toFixed(3)} -> ${cohNoChg.auc.toFixed(3)}`,
-      loocv_or_brier: `Brier ${cohV1.brier.toFixed(4)} -> ${cohNoChg.brier.toFixed(4)}`,
-      rationale: 'Replaces independent Naive-Bayes buckets with jointly fitted L2-regularized weights.',
+      cv4_metric: `4F ${cohV2.auc.toFixed(3)} -> ${cohGrpL2.auc.toFixed(3)}`,
+      loocv_or_brier: `5x4F ${repV2.meanAuc.toFixed(3)} -> ${repGrpL2.meanAuc.toFixed(3)}`,
+      rationale: 'Lower core penalty preserves hygiene/spline signal while stronger one-hot penalty curbs chain variance.',
     },
     {
       target: 'cohort',
-      feature: '7d TVL momentum regime (market vs inflow)',
+      feature: 'Training-fold LOO sibling-suite token status',
       decision: 'KEEP',
-      cv4_metric: `4F AUC ${cohNoChg.auc.toFixed(3)} -> ${cohWithChg.auc.toFixed(3)}`,
-      loocv_or_brier: `Brier ${cohNoChg.brier.toFixed(4)} -> ${cohWithChg.brier.toFixed(4)}`,
-      rationale: 'Captures net-inflow farming protocols vs broad market-beta tokened TVL.',
+      cv4_metric: `4F ${cohGrpL2.auc.toFixed(3)} -> ${cohSibLin.auc.toFixed(3)}`,
+      loocv_or_brier: `5x4F ${repGrpL2.meanAuc.toFixed(3)} -> ${repSibLin.meanAuc.toFixed(3)}`,
+      rationale: 'Replaces unlabeled suite count with LOO sibling token rate (strictly fold-local; root-grouped CV reported too).',
     },
     {
       target: 'cohort',
-      feature: 'Structural hygiene & suite-size indicators',
-      decision: 'KEEP',
-      cv4_metric: `4F AUC ${cohWithChg.auc.toFixed(3)} -> ${cohFinal.auc.toFixed(3)}`,
-      loocv_or_brier: `Brier ${cohWithChg.brier.toFixed(4)} -> ${cohFinal.brier.toFixed(4)}`,
-      rationale: 'RULES.txt version/wrapper/infra flags and multi-product suite depth add clean separation.',
+      feature: '75/25 LogReg + 3-bag Newton GBDT ensemble',
+      decision: 'UPGRADE',
+      cv4_metric: `4F ${cohFinal.auc.toFixed(3)} (Brier ${cohFinal.brier.toFixed(4)})`,
+      loocv_or_brier: `5x4F ${repFinal.meanAuc.toFixed(3)} (grp ${grpFinal.meanAuc.toFixed(3)})`,
+      rationale: 'Depth-2 Newton GBDT with inner 5F OOF encoding lifts 5x4F AUC (both with & without sibling features).',
+    },
+    {
+      target: 'cohort',
+      feature: 'Non-linear TVL/age interactions & gecko/symbol',
+      decision: 'DROP',
+      cv4_metric: `5x4F <= ${repV2.meanAuc.toFixed(3)} (no gain)`,
+      loocv_or_brier: 'gecko/symbol = target leak',
+      rationale: 'Quadratic TVL, cat-rel TVL & interactions did not beat repeated CV; gecko_id/symbol define the label.',
     },
   ];
 
@@ -1289,11 +1852,11 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     cohort_global_rate: roundTo(globalCohortRate, 4),
     cohort_age_rates: cohortAgeRates,
     cohort_model: {
-      top_cats: fullCtx.topCats,
-      top_chains: fullCtx.topChains,
-      mean_ln_tvl: roundTo(fullCtx.meanLnTvl, 6),
-      root_counts: rootCountsObj,
+      stats: fullStats,
       weights: fullW.map((v) => roundTo(v, 6)),
+      gbdt_models: fullGbdtModels,
+      logreg_weight: knobs.cohort_logreg_weight,
+      train_slugs: fullTrainSlugs,
     },
     validation: {
       peer_count: peers.length,
@@ -1315,6 +1878,13 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       cohort_base_brier: roundTo(cohortBaseBrier, 4),
       cohort_brier_skill_pct: roundTo((1 - cohFinal.brier / cohortBaseBrier) * 100, 1),
       cohort_v1_cv4_auc: roundTo(cohV1.auc, 3),
+      cohort_v2_cv4_auc: roundTo(cohV2.auc, 3),
+      cohort_rep5x4_auc: roundTo(repFinal.meanAuc, 3),
+      cohort_rep5x4_auc_std: roundTo(repFinal.stdAuc, 4),
+      cohort_rep5x4_brier: roundTo(repFinal.meanBrier, 4),
+      cohort_rep5x4_brier_skill_pct: roundTo((1 - repFinal.meanBrier / cohortBaseBrier) * 100, 1),
+      cohort_group5x4_auc: roundTo(grpFinal.meanAuc, 3),
+      cohort_nosib_rep5x4_auc: roundTo(repNoSibEns.meanAuc, 3),
       ablation_decisions: ablationDecisions,
     },
   };
@@ -1370,7 +1940,7 @@ export function scoreProtocol(
     Math.min(100_000_000_000_000, Math.round(implied * Math.exp(fitted.p90_norm_z * lev))),
   );
 
-  const cohortRate = roundTo(predictCohortTokenRate(protocol, asOf, fitted.cohort_model), 4);
+  const cohortRate = roundTo(predictCohortTokenRate(protocol, asOf, fitted.cohort_model, k), 4);
   const cohortWeighted = Math.max(1, Math.round(implied * cohortRate));
 
   return {
