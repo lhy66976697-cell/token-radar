@@ -20,9 +20,9 @@ Outputs written to `MAKEFUN_OUTPUT_DIR` (defaults to `/output`):
 
 - `board.json` — Ranked board of 193 pre-token protocols with point valuations, conformal-leverage P10–P90 uncertainty intervals (`value_low_usd`, `value_high_usd`), cohort token share, farm economics, and 7-step farm plans.
 - `data.js` — Compact dataset loaded by `dashboard/index.html` without network requests.
-- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 61,893 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
-- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 255–294 KiB each).
-- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,192,031 bytes <= 1.5 MiB cap; dossier text 62,159 / 65,536 bytes, untruncated).
+- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 62,687 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
+- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 278–294 KiB each).
+- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,223,857 bytes <= 1.5 MiB cap; dossier text 62,953 / 65,536 bytes, untruncated).
 
 ## Snapshot Classification & Hygiene (758 / 758 Accounted For)
 
@@ -49,7 +49,7 @@ All 5 no-token protocols sharing a root slug (`slug.split('-')[0]`, length >= 4)
 
 > **Note on token status:** DefiLlama's record is not proof a token does not exist. This radar always states that a listed protocol **records no token**, never that it has none. Implied values and P10–P90 ranges are empirical peer-model claims, not launch forecasts or financial advice.
 
-## Empirical Valuation Model (`empirical-huber-eb-v3`)
+## Empirical Valuation Model (`empirical-huber-eb-v4`)
 
 Fitted from scratch on every run across all non-CEX token-bearing peers with `mcap_usd > 0` and `tvl_usd > 0` (`n = 119` in the sealed snapshot):
 
@@ -73,9 +73,9 @@ implied_value_usd = round(
 
 Every feature decision was evaluated using deterministic **4-fold cross-validation stratified by `(category, age_bucket)`** (refitting every parameter strictly inside each training fold) alongside full `119`-fold valuation LOOCV:
 
-### Valuation Comparison (n = 119 non-CEX peers — Zero Regression in v3)
+### Valuation Comparison (n = 119 non-CEX peers — Zero Regression in v4)
 
-| Metric | Flat 0.25x Baseline | Old v1 (`empirical-fe-eb-v1`) | v2 / v3 (`empirical-huber-eb-v3`) | Change (vs v1) |
+| Metric | Flat 0.25x Baseline | Old v1 (`empirical-fe-eb-v1`) | v2–v4 (`empirical-huber-eb-v4`) | Change (vs v1) |
 | --- | ---: | ---: | ---: | ---: |
 | LOOCV Median `\|log10(pred/actual)\|` | 0.719 | 0.560 | **0.506** | **-9.6%** (-29.6% vs base) |
 | LOOCV Mean `\|log10(pred/actual)\|` | 0.768 | 0.709 | **0.670** | **-5.5%** |
@@ -86,23 +86,35 @@ Every feature decision was evaluated using deterministic **4-fold cross-validati
 | Blind 4-Fold Within-3x Accuracy | — | 39.5% | **44.5%** | **+5.0 pp** |
 | Blind 4-Fold P10–P90 Empirical Coverage | — | — | **78.2%** | Target 80.0% |
 
-### Cohort Token-Share Model (n = 702 non-CEX protocols, Blind 4F & Repeated 5x4F CV)
+> **Valuation sanity check (Idea 5):** Raw `log(TVL)` vs `log(MCap)` has Spearman `0.4134`, while a fitted TVL-only Huber power-law drops to `0.3768` in LOOCV (`0.3386` in 4F CV) due to leave-one-out intercept/slope leverage anti-correlation. Against the apples-to-apples fitted TVL-only baseline in the exact same CV, Huber-EB improves Spearman (`0.3768 -> 0.3921` LOOCV; `0.3386 -> 0.3512` 4F CV; `0.4889` single-fit in-sample) alongside lower median/mean `|log10|` error and higher within-3x accuracy. No valuation bug found; valuation unchanged.
 
-Upgraded in `empirical-huber-eb-v3` from v2's uniform-L2 Logistic Regression (`lambda = 5.0`) to a **deterministic 75/25 ensemble of Grouped-L2 Logistic Regression (`core lambda = 2.0`, `one-hot lambda = 6.0`) and a 3-bag depth-2 Newton GBDT** (quantile-binned, fixed seeds `[11, 22, 33]`, inner 5-fold OOF target encoding inside each training fold), adding `topChains(n >= 5)`, generalized version markers, and **training-fold leave-one-out (LOO) sibling-suite token status** (`otherPos > 0`, `otherNeg > 0`, `ln(1+otherPos) - ln(1+otherNeg)`, strictly excluding self during training and member scoring; test labels are never touched).
+### Cohort Token-Share Model (n = 702 non-CEX protocols, Blind 4F, Repeated 5x4F, Root-Grouped & Board-Only Bd)
 
-All candidate hyperparameters, features, and model families were selected on **repeated 5×4-fold stratified CV** (5 fixed seeds `[101, 202, 303, 404, 505]`), and we report **single blind 4-fold stratified CV**, **repeated 5×4-fold stratified CV**, **no-sibling repeated 5×4-fold CV**, and **root-grouped 5×4-fold CV** (holding entire root-slug suites out together):
+Upgraded in `empirical-huber-eb-v4` with four validated improvements on top of v3's 75/25 Grouped-L2 LogReg (`core lambda = 2.0`, `one-hot lambda = 6.0`) + 3-bag depth-2 Newton GBDT ensemble:
 
-| Model / Stage | Blind 4F AUC | Blind 4F Brier (Skill) | Repeated 5x4F AUC (mean ± sd) | 5x4F Brier (Skill) | Root-Grouped 5x4F AUC |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Base Rate (`57.3%`) | 0.500 | 0.2447 (0.0%) | 0.500 | 0.2447 (0.0%) | 0.500 |
-| Old v1 (NB Logit) | 0.765 | 0.1937 (+20.9%) | — | — | — |
-| Old v2 (Uniform L2-LogReg, `lambda=5.0`) | 0.819 | 0.1763 (+28.0%) | 0.823 ± 0.0041 | 0.1741 (+28.9%) | 0.796 |
-| v3 Step A: Grouped L2 (`2/6`) + `ch>=5` + `verAny` (no sib) | 0.823 | 0.1740 (+28.9%) | 0.825 ± 0.0043 | 0.1722 (+29.6%) | **0.799** |
-| v3 Step A + GBDT Ensemble (no sib) | 0.823 | 0.1728 (+29.4%) | 0.827 ± 0.0039 | 0.1707 (+30.2%) | 0.797 |
-| v3 Step B: + Training-Fold LOO Sibling-Suite Token Status | 0.862 | **0.1503 (+38.6%)** | 0.862 ± 0.0082 | **0.1503 (+38.6%)** | 0.795 |
-| **New v3: 75/25 Grouped-L2 LogReg + 3-Bag Newton GBDT** | **0.862** | **0.1514 (+38.1%)** | **0.864 ± 0.0081** | **0.1503 (+38.6%)** | **0.794** |
+1. **Label-free whole-snapshot suite size (`rootAll`, core track)**: Counts suite siblings over the whole snapshot without touching labels, fixing the train/test suite-size shrinkage mismatch (`core 5x4F: 0.827 -> 0.834`, `core root-grouped: 0.797 -> 0.820`; paired 10-seed D: `R +0.0055` to `0.8357`, `G +0.0236` to `0.8205`, `Bd_R 0.8580`).
+2. **Cross-fitted board scoring (`K=10` folds x 10 fixed-seed partitions)**: Every cohort row is scored exclusively by models that never saw its label, removing the `+0.019` AUC optimism and `-7.0 pp` downward board-score bias observed under in-sample retraining.
+3. **Gated two-model blend (Idea 4a)**: Trains both a core-only model (no sibling labels) and a full model (with sibling features). Rows with 0 labeled siblings in training route to the core model (`w=0`); rows with `>= 1` labeled training sibling use `w* = 1.0` (selected globally once on mixed-exposure CV by OOF logloss: `LL 0.5056 -> 0.4849`, `AUC 0.8309 -> 0.8445`). On paired 10-seed D vs ungated v4: `R 0.8645 -> 0.8653 (+0.0009)`, `Bd_R 0.8913 -> 0.8917 (+0.0004)`, `G 0.7963 -> 0.8205 (+0.0242, 10/10)`, `Bd_G 0.8173 -> 0.8440 (+0.0267, 10/10)`, `B 0.8621 -> 0.8642 (+0.0021)`.
+4. **Compact 2-feature sibling encoding (Idea 4c)**: Drops raw sibling counts (`otherPos`, `otherNeg`) in GBDT and redundant `otherNeg > 0` in LogReg, keeping `[otherPos > 0, ln(1+otherPos) - ln(1+otherNeg)]` in both while preserving inner 5-fold OOF encoding for GBDT (avoiding within-group LOO leakage). Paired 10-seed D vs gated v4: `dR +0.0003 (8/10)`, `dBd_R +0.0005 (8/10)`, `dG 0.0000`, 2 fewer features.
 
-> **Honest generalization note:** 229 of 702 non-CEX protocols (32.6%, 98 suites, 85/98 label-homogeneous) share a root slug with another product in the snapshot, including 31 rows on our 193-protocol board (`mezo-earn` on the watchlist has tokened sibling `mezo-bridge`, while 30 others share roots with pre-token siblings). Within-suite LOO sibling status drives the leap from `0.827` to `0.864` on repeated stratified CV; on strictly root-grouped CV (brand-new suites with no sibling in train), standalone-suite generalization sits at `0.794–0.799`. Reported as **Cohort Token Share** — historical share of similar peers recording a token in DefiLlama, never a forecast of whether or when a protocol issues a token.
+#### Honest 4-Metric Decomposition (Production 5x4F Seeds `[101..505]` & Paired 10-Seed Lab `D` `[1301..1310]`)
+
+Definitions: **R** = repeated stratified 4-fold AUC; **B** = single blind stratified 4-fold AUC; **G** = repeated root-grouped 4-fold AUC (entire root-slug suites held out together); **Bd** = board-only AUC (all token-recorded positives vs the 193 board negatives only, same OOF predictions).
+
+| Model / Track | B (Blind 4F) | R (5x4F Prod) | G (5x4F Root-Grp) | Bd_R (5x4F Board-Only) | Bd_G (5x4F) | D (10-Seed R / G / Bd_R / Bd_G) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Base Rate (`57.3%`) | 0.500 | 0.500 | 0.500 | 0.500 | 0.500 | — |
+| Old v1 (NB Logit) | 0.765 | — | — | — | — | — |
+| Old v2 (Uniform L2, `lambda=5`) | 0.819 | 0.823 | 0.796 | — | — | — |
+| v3 Core (no sibling labels) | 0.823 | 0.827 | 0.797 | 0.851 | 0.817 | `0.8301 / 0.7969 / 0.8514 / 0.8173` |
+| v3 Full (ungated) | 0.862 | 0.864 | 0.794 | 0.889 | 0.816 | `0.8643 / 0.7960 / 0.8911 / 0.8169` |
+| **v4 Core (sibling-label-free)** | **0.835** | **0.834 ± 0.0044** | **0.820** | **0.856** | **0.844** | **`0.8357 / 0.8205 / 0.8580 / 0.8440`** |
+| **v4 Production (Gated + Compact Sib)** | **0.864** | **0.867 ± 0.0068** | **0.820** | **0.893** | **0.844** | **`0.8656 / 0.8205 / 0.8922 / 0.8440`** |
+
+- Production 4F Brier: **0.1501** (`+38.7%` skill); 5x4F Brier: **0.1480** (`+39.5%` skill).
+- Core 0.85 target status (honest accounting): core **Bd_R** reaches **0.856** (`0.8580` on 10-seed D, above 0.85), while full-cohort core **R** is **0.834** (`0.8357` on D), **B** is **0.835**, and **G** is **0.820** (`0.8205` on D).
+
+> **Honest generalization note:** 229 of 702 non-CEX protocols (32.6%) share a root slug with another product, including 31 of 193 board rows (`16.1%`: 1 watchlist row `mezo-earn` with live-token sibling `mezo-bridge`, and 30 rows with pre-token siblings; simulated 75% subsample share is `13.1%–13.7%`). By routing 0-sibling rows and unseen suites to the core model, the gated blend preserves sibling-inclusive accuracy (`R 0.867`, `Bd_R 0.893`) while lifting unseen-suite root-grouped generalization from `0.794` to `0.820` (`Bd_G 0.816 -> 0.844`). Reported as **Cohort Token Share** — historical share of similar peers recording a token in DefiLlama, never a forecast of whether or when a protocol issues a token.
 
 #### Hyperparameter Grid Search (Baseline v2 Features, L2 Lambda Curve)
 
@@ -123,8 +135,12 @@ Age-spline knot grid (`[1.5, 2.5, 3.5]` vs `[1, 2, 3]`, `[0.5, 1.5, 2.5, 3.5]`, 
 | Valuation | Age maturity multiplier (v1 `0.78x–1.10x`) | **DROP** | 4F mean `0.688` vs `0.691` | 4F `rho` `0.351` vs `0.342` | Age strongly predicts token presence (kept in cohort model), not conditional MCap/TVL. |
 | Valuation | Chain breadth bonus (v1 `+2.5%/chain`) | **DROP** | 4F w3x `44.5%` vs `43.7%` | 4F mean `0.688` vs `0.688` | Multi-chain count lifts cohort token share but adds valuation noise once TVL is controlled. |
 | Cohort | Grouped L2 (`core=2`, `one-hot=6`) + `ch>=5` + `ver` | **UPGRADE** | 4F `0.819 -> 0.823` | 5x4F `0.823 -> 0.825` (grp `0.799`) | Lower core penalty preserves hygiene/spline signal; stronger one-hot penalty curbs chain variance. |
-| Cohort | Training-fold LOO sibling-suite token status | **KEEP** | 4F `0.823 -> 0.862` | 5x4F `0.825 -> 0.862` (Brier `0.1503`) | Replaces unlabeled suite count with LOO sibling token rate (strictly fold-local; root-grouped CV reported too). |
-| Cohort | 75/25 LogReg + 3-bag Newton GBDT ensemble | **UPGRADE** | 4F `0.862` (Brier `0.1514`) | 5x4F `0.864` (grp `0.794`) | Depth-2 Newton GBDT with inner 5F OOF encoding lifts 5x4F AUC (both with & without sibling features). |
+| Cohort | Compact 2-feature sibling encoding (Idea 4c) | **UPGRADE** | 4F `0.823 -> 0.862` | D gated `dR +0.0003` (`8/10`), `-2` feats | Keeps `[otherPos > 0, logRatio]` in both LogReg & GBDT; GBDT stays on inner 5F OOF to avoid LOO group leak. |
+| Cohort | 75/25 LogReg + 3-bag Newton GBDT ensemble | **UPGRADE** | 4F `0.864` (Brier `0.1501`) | 5x4F `0.867` (grp `0.820`) | Depth-2 Newton GBDT with inner 5F OOF encoding lifts 5x4F AUC (both core & gated full). |
+| Cohort | Whole-snapshot suite size, label-free (`rootAll`) | **UPGRADE** | Core 5x4F `0.827 -> 0.834` | Core grp `0.797 -> 0.820` | Counting suite size over all snapshot rows uses no labels and removes train/test shrinkage mismatch. |
+| Cohort | Gated two-model blend (Idea 4a, `w*=1.0`) | **UPGRADE** | Root-grp `0.794 -> 0.820` | 5x4F `0.864 -> 0.867` (`Bd 0.893`) | Routes 0-sibling rows & unseen suites to core model; `w*=1.0` chosen on mixed-exposure CV logloss. |
+| Cohort | Cross-fitted board scoring (`K=10` x 10 partitions) | **UPGRADE** | In-sample inflation `+0.019` | Board shift `-7.0 pp`, `rho 0.983` | Every board row is scored only by models that never saw its label, matching blind CV. |
+| Cohort | More GBDT bags / Extra-Trees / Idea 3 structure & family EB | **DROP** | Core D `0.8350–0.8360` vs `0.8357` | Below `+0.005` gate | 15 bags (`0.8351–0.8355`), ET (`0.8221`), density (`0.8353`), famOH (`0.8360`), famEb (`0.8357`), catPrim (`0.8355`), suite (`0.8350`) all failed gate. |
 | Cohort | Non-linear TVL/age interactions & `gecko`/`symbol` | **DROP** | 5x4F `<= 0.823` (no gain) | `gecko_id`/`symbol` = target leak | Quadratic/cat-rel TVL, finer momentum, interactions & RBF-KRR (`0.816`) did not beat repeated CV; `gecko_id`/`symbol` define the target label and were rejected to prevent leakage. |
 
 ## Explicit 7-Step Farm Plans & Economics

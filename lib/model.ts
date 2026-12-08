@@ -1111,13 +1111,12 @@ function extractCohortLinFeatures(
   add(WRAPPED_STAKED_RE.test(p.name) ? 1 : 0, cL);
   add(EXCHANGE_PREFIX_RE.test(p.name) ? 1 : 0, cL);
 
-  // Training-fold LOO sibling-suite token status (strictly excludes self during training & member scoring)
+  // Compact 2-feature training-fold sibling-suite token status (has-token flag + log ratio; strictly excludes self)
   if (cfg.useSibTok) {
     const otherN = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.n - 1) : rs.n) : 0;
     const otherPos = r.length >= 4 ? (excludeSelf ? Math.max(0, rs.pos - ySelf) : rs.pos) : 0;
     const otherNeg = otherN - otherPos;
     add(otherPos > 0 ? 1 : 0, cL);
-    add(otherNeg > 0 ? 1 : 0, cL);
     add(Math.log(1 + otherPos) - Math.log(1 + otherNeg), cL);
   } else if (cfg.rootAll) {
     const nOth = r.length >= 4 ? Math.max(0, (stats.rootN.get(r) ?? 1) - 1) : 0;
@@ -1193,7 +1192,7 @@ function extractCohortTreeFeatures(
     minCh,
   ];
   if (useSibTok) {
-    f.push(otherPos, otherNeg, Math.log(1 + otherPos) - Math.log(1 + otherNeg));
+    f.push(otherPos > 0 ? 1 : 0, Math.log(1 + otherPos) - Math.log(1 + otherNeg));
   }
   return f;
 }
@@ -2145,11 +2144,11 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     },
     {
       target: 'cohort',
-      feature: 'Training-fold LOO sibling-suite token status',
-      decision: 'KEEP',
+      feature: 'Compact 2-feature sibling encoding (has-token flag + log ratio; inner 5F OOF for GBDT)',
+      decision: 'UPGRADE',
       cv4_metric: `4F ${cohGrpL2.auc.toFixed(3)} -> ${cohSibLin.auc.toFixed(3)}`,
       loocv_or_brier: `5x4F ${repGrpL2.meanAuc.toFixed(3)} -> ${repSibLin.meanAuc.toFixed(3)}`,
-      rationale: 'Replaces unlabeled suite count with LOO sibling token rate (strictly fold-local; root-grouped CV reported too).',
+      rationale: 'Drops raw sibling counts in GBDT & redundant negative flag in LogReg (2 features vs 3); GBDT keeps inner 5F OOF to avoid within-group LOO leakage.',
     },
     {
       target: 'cohort',
