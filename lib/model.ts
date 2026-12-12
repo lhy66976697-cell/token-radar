@@ -86,6 +86,7 @@ export interface CategoryMultipleFit {
   peer_count: number;
   raw_median_ratio: number;
   shrunk_mult_at_ref: number;
+  shrunk_mult_se: number;
   uses_category: boolean;
 }
 
@@ -190,17 +191,23 @@ export interface FittedModel {
   version: string;
   knobs: ModelKnobs;
   beta: number;
+  beta_se: number;
+  beta_ci90: [number, number];
   ref_tvl_usd: number;
   var_ln_tvl: number;
   global_log_alpha: number;
   global_mult_at_ref: number;
+  global_mult_se: number;
+  global_mult_ci90: [number, number];
   global_raw_median_ratio: number;
+  boot_replicates: number;
   p10_norm_z: number;
   p90_norm_z: number;
   category_multiples: Record<string, CategoryMultipleFit>;
   cohort_global_rate: number;
   cohort_age_rates: Record<string, AgeCohortRate>;
   cohort_model: FittedCohortModel;
+  boot_cores?: PeersCoreFit[];
   validation: ValidationMetrics;
 }
 
@@ -215,6 +222,9 @@ export interface FarmStepDetail {
 
 export interface FarmEconomics {
   primary_chain: string;
+  secondary_chain: string;
+  cadence_label: string;
+  cadence_count: number;
   capital_usd: number;
   secondary_capital_usd: number;
   total_capital_usd: number;
@@ -222,6 +232,15 @@ export interface FarmEconomics {
   hold_weeks: number;
   est_gas_min_usd: number;
   est_gas_max_usd: number;
+  est_gas_mid_usd: number;
+  gas_drag_pct: number;
+  scenario_pool_pct: number;
+  est_pool_usd: number;
+  pro_rata_gross_usd: number;
+  pro_rata_ev_usd: number;
+  breakeven_cap_usd: number;
+  roi_ev_per_gas: number;
+  verdict: string;
 }
 
 export interface ValuationBreakdown {
@@ -255,8 +274,13 @@ export interface BoardRow {
   implied_value_usd: number;
   value_low_usd: number;
   value_high_usd: number;
+  curve_low_usd: number;
+  curve_high_usd: number;
+  rank_low: number;
+  rank_high: number;
   cohort_token_rate: number;
   cohort_weighted_usd: number;
+  flags: string[];
   valuation: ValuationBreakdown;
   farm_economics: FarmEconomics;
   farm_steps: string[];
@@ -264,6 +288,8 @@ export interface BoardRow {
 
 export interface CompactBoardRow {
   rank: number;
+  rank_low: number;
+  rank_high: number;
   slug: string;
   name: string;
   tier: CandidateTier;
@@ -276,8 +302,11 @@ export interface CompactBoardRow {
   implied_value_usd: number;
   value_low_usd: number;
   value_high_usd: number;
+  curve_low_usd: number;
+  curve_high_usd: number;
   cohort_token_rate: number;
   cohort_weighted_usd: number;
+  flags: string[];
   cat_mult_at_ref: number;
   cat_peer_count: number;
   used_category_fit: boolean;
@@ -325,12 +354,21 @@ export interface UniverseCounts {
   excluded_by_reason: Record<string, number>;
 }
 
+export interface DashboardCopy {
+  methodology_summary: string;
+  cohort_summary: string;
+  limits_short: string;
+  limits_items: string[];
+  excluded_note: string;
+}
+
 export interface DashboardPayload {
   as_of: string;
   source: string;
   floor_usd: number;
   counts: UniverseCounts;
-  model: Omit<FittedModel, 'cohort_model'>;
+  copy: DashboardCopy;
+  model: Omit<FittedModel, 'cohort_model' | 'boot_cores'>;
   rows: CompactBoardRow[];
   live: LiveTokenRow[];
   excluded_sample: ExcludedRow[];
@@ -836,6 +874,40 @@ function evalValuationSplit(
     w3x: (errs.filter((e) => e <= log3).length / errs.length) * 100,
     rho: spearmanCorrelation(preds, actuals),
   };
+}
+
+function evalValuationLoocv(
+  peers: readonly SnapshotProtocol[],
+  asOf: string,
+  knobs: ModelKnobs,
+  useLegacyOls = false,
+): { med: number; mean: number; w3x: number; rho: number } {
+  const preds: number[] = [];
+  const actuals: number[] = [];
+  const errs: number[] = [];
+  for (let i = 0; i < peers.length; i++) {
+    const test = peers[i]!;
+    const train = peers.filter((_, j) => j !== i);
+    const core = useLegacyOls ? fitLegacyOlsCore(train, knobs) : fitPeersCore(train, knobs);
+    const pr = predictFromCore(test, asOf, core, knobs);
+    preds.push(pr);
+    actuals.push(test.mcap_usd!);
+    errs.push(Math.abs(Math.log10(pr) - Math.log10(test.mcap_usd!)));
+  }
+  const log3 = Math.log10(3);
+  return {
+    med: median(errs),
+    mean: errs.reduce((s, v) => s + v, 0) / errs.length,
+    w3x: (errs.filter((e) => e <= log3).length / errs.length) * 100,
+    rho: spearmanCorrelation(preds, actuals),
+  };
+}
+
+function sampleStd(values: readonly number[]): number {
+  if (values.length < 2) return 0;
+  const mu = values.reduce((s, v) => s + v, 0) / values.length;
+  const v = values.reduce((s, x) => s + (x - mu) * (x - mu), 0) / (values.length - 1);
+  return Math.sqrt(Math.max(0, v));
 }
 
 // ---------------------------------------------------------------------------
@@ -1914,6 +1986,39 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const globalMultAtRef = Math.exp(core.globalLogAlpha + (core.beta - 1) * core.lnRef);
   const globalRawMedian = median(peers.map((p) => p.mcap_usd! / p.tvl_usd));
 
+  // Deterministic B=200 peer bootstrap for coefficient error bars and rank stability ranges.
+  const BOOT_REPLICATES = 200;
+  const bootRng = makeSeededRng(20261114);
+  const bootCores: PeersCoreFit[] = [];
+  const bootBetas: number[] = [];
+  const bootGlobalMults: number[] = [];
+  const bootCatSamples = new Map<string, number[]>();
+  for (let b = 0; b < BOOT_REPLICATES; b++) {
+    const sample: SnapshotProtocol[] = new Array(peers.length);
+    for (let i = 0; i < peers.length; i++) {
+      sample[i] = peers[Math.floor(bootRng() * peers.length)]!;
+    }
+    const bc = fitPeersCore(sample, knobs);
+    bootCores.push(bc);
+    bootBetas.push(bc.beta);
+    bootGlobalMults.push(Math.exp(bc.globalLogAlpha + (bc.beta - 1) * bc.lnRef));
+    for (const cat of core.catAlphaMap.keys()) {
+      const info = bc.catAlphaMap.get(cat);
+      const logA = info !== undefined ? info.logAlpha : bc.globalLogAlpha;
+      const mult = Math.exp(logA + (bc.beta - 1) * bc.lnRef);
+      const arr = bootCatSamples.get(cat) ?? [];
+      arr.push(mult);
+      bootCatSamples.set(cat, arr);
+    }
+  }
+  const betaSe = roundTo(sampleStd(bootBetas), 4);
+  const betaCi90: [number, number] = [roundTo(quantile(bootBetas, 0.05), 4), roundTo(quantile(bootBetas, 0.95), 4)];
+  const globalMultSe = roundTo(sampleStd(bootGlobalMults), 4);
+  const globalMultCi90: [number, number] = [
+    roundTo(quantile(bootGlobalMults, 0.05), 4),
+    roundTo(quantile(bootGlobalMults, 0.95), 4),
+  ];
+
   const categoryMultiples: Record<string, CategoryMultipleFit> = {};
   for (const cat of [...core.catAlphaMap.keys()].sort(cmpCodeUnit)) {
     const info = core.catAlphaMap.get(cat)!;
@@ -1923,6 +2028,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       peer_count: info.peerCount,
       raw_median_ratio: roundTo(info.rawMedian, 4),
       shrunk_mult_at_ref: roundTo(shrunkAtRef, 4),
+      shrunk_mult_se: roundTo(sampleStd(bootCatSamples.get(cat) ?? []), 4),
       uses_category: info.usedCat,
     };
   }
@@ -2063,6 +2169,9 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const repV2 = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgV2);
   const repGrpL2 = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgGrpL2);
   const repSibLin = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgSibLin);
+  const grpV2 = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgV2);
+  const grpGrpL2 = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgGrpL2);
+  const grpSibLin = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgSibLin);
 
   // Core (sibling-label-free), ungated full, and gated two-model blend (production) OOF logits.
   const coreB = evalCohortOof(cohortSet, cohortFolds, asOf, cfgNoSibEns);
@@ -2211,6 +2320,21 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     false,
   );
   const k6Cv4 = evalValuationSplit(peers, peerFolds, snapshot.as_of, { ...knobs, shrinkage_prior: 6 }, false);
+  const v1Loo = evalValuationLoocv(peers, snapshot.as_of, v1Knobs, true);
+  const k6Loo = evalValuationLoocv(peers, snapshot.as_of, { ...knobs, shrinkage_prior: 6 }, false);
+  const noGrowthLoo = evalValuationLoocv(peers, snapshot.as_of, { ...knobs, growth_weight: 0 }, false);
+  const withMatLoo = evalValuationLoocv(
+    peers,
+    snapshot.as_of,
+    { ...knobs, maturity_base: 0.78, maturity_span: 0.32 },
+    false,
+  );
+  const withBreadthLoo = evalValuationLoocv(
+    peers,
+    snapshot.as_of,
+    { ...knobs, breadth_per_chain: 0.025 },
+    false,
+  );
 
   const log3 = Math.log10(3);
   const looMed = median(looErrs);
@@ -2221,115 +2345,99 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const ablationDecisions: AblationRecord[] = [
     {
       target: 'valuation',
-      feature: 'Joint Huber-IRLS scale curve (vs OLS FE)',
+      feature: 'Joint Huber-IRLS scale curve (vs OLS fixed effects)',
       decision: 'UPGRADE',
       cv4_metric: `4F med ${v1Cv4.med.toFixed(3)} -> ${cv4Val.med.toFixed(3)}`,
-      loocv_or_brier: `4F mean ${v1Cv4.mean.toFixed(3)} -> ${cv4Val.mean.toFixed(3)}`,
-      rationale: 'Downweights MCap/TVL outliers and estimates beta jointly with shrunk category effects.',
+      loocv_or_brier: `LOOCV med ${v1Loo.med.toFixed(3)} -> ${looMed.toFixed(3)}`,
+      rationale: 'Downweights MCap/TVL outliers and estimates scale elasticity jointly with shrunk category effects.',
     },
     {
       target: 'valuation',
-      feature: 'Shrinkage prior k=8, min_peers=3 (vs k=6)',
+      feature: 'Empirical-Bayes shrinkage prior k=8, min 3 peers (vs k=6)',
       decision: 'UPGRADE',
       cv4_metric: `4F w3x ${k6Cv4.w3x.toFixed(1)}% -> ${cv4Val.w3x.toFixed(1)}%`,
-      loocv_or_brier: `4F mean ${k6Cv4.mean.toFixed(3)} -> ${cv4Val.mean.toFixed(3)}`,
-      rationale: 'Stronger Empirical-Bayes pooling tightens small-category variance while keeping fallback clean.',
+      loocv_or_brier: `LOOCV w3x ${k6Loo.w3x.toFixed(1)}% -> ${looW3x.toFixed(1)}%`,
+      rationale: 'Stronger Empirical-Bayes pooling tightens small-category variance while preserving clean fallback.',
     },
     {
       target: 'valuation',
-      feature: '7d TVL momentum (w=0.10 on [-30%,+60%])',
+      feature: '7d TVL momentum multiplier (w=0.10 on [-30%,+60%])',
       decision: 'KEEP',
       cv4_metric: `4F w3x ${noGrowthCv4.w3x.toFixed(1)}% -> ${cv4Val.w3x.toFixed(1)}%`,
-      loocv_or_brier: `LOO med ${looMed.toFixed(3)} (rho ${spearmanCorrelation(looPreds, looActuals).toFixed(3)})`,
-      rationale: 'Tighter clamps & lower weight retain momentum signal without noisy tail extrapolation.',
+      loocv_or_brier: `LOOCV med ${noGrowthLoo.med.toFixed(3)} -> ${looMed.toFixed(3)}`,
+      rationale: 'Tight clamps retain recent growth signal without noisy tail extrapolation (max +/-3% to +6% effect).',
     },
     {
       target: 'valuation',
-      feature: 'Age maturity multiplier (v1 0.78x-1.10x)',
+      feature: 'Age maturity multiplier in valuation (0.78x-1.10x)',
       decision: 'DROP',
       cv4_metric: `4F mean ${cv4Val.mean.toFixed(3)} vs ${withMatCv4.mean.toFixed(3)}`,
-      loocv_or_brier: `4F rho ${cv4Val.rho.toFixed(3)} vs ${withMatCv4.rho.toFixed(3)}`,
-      rationale: 'Age predicts token presence (kept in cohort model), not conditional MCap/TVL multiple.',
+      loocv_or_brier: `LOOCV mean ${looMean.toFixed(3)} vs ${withMatLoo.mean.toFixed(3)}`,
+      rationale: 'Age predicts whether a protocol records a token (kept in cohort model), not conditional MCap/TVL.',
     },
     {
       target: 'valuation',
-      feature: 'Chain breadth bonus (v1 +2.5%/chain)',
+      feature: 'Chain breadth bonus in valuation (+2.5%/chain)',
       decision: 'DROP',
       cv4_metric: `4F w3x ${cv4Val.w3x.toFixed(1)}% vs ${withBreadthCv4.w3x.toFixed(1)}%`,
-      loocv_or_brier: `4F mean ${cv4Val.mean.toFixed(3)} vs ${withBreadthCv4.mean.toFixed(3)}`,
-      rationale: 'Multi-chain count lifts cohort token share but adds valuation noise once TVL is controlled.',
+      loocv_or_brier: `LOOCV med ${looMed.toFixed(3)} vs ${withBreadthLoo.med.toFixed(3)}`,
+      rationale: 'Chain count lifts cohort token share but adds valuation noise once TVL and category are controlled.',
     },
     {
       target: 'cohort',
-      feature: 'Grouped L2 (core=2, one-hot=6) + ch>=5 + ver',
+      feature: 'Grouped L2 regularization (core=2, one-hot=6) + chain/version flags',
       decision: 'UPGRADE',
-      cv4_metric: `4F ${cohV2.auc.toFixed(3)} -> ${cohGrpL2.auc.toFixed(3)}`,
-      loocv_or_brier: `5x4F ${repV2.meanAuc.toFixed(3)} -> ${repGrpL2.meanAuc.toFixed(3)}`,
-      rationale: 'Lower core penalty preserves hygiene/spline signal while stronger one-hot penalty curbs chain variance.',
-    },
-    {
-      target: 'cohort',
-      feature: 'Compact 2-feature sibling encoding (has-token flag + log ratio; inner 5F OOF for GBDT)',
-      decision: 'UPGRADE',
-      cv4_metric: `4F ${cohGrpL2.auc.toFixed(3)} -> ${cohSibLin.auc.toFixed(3)}`,
-      loocv_or_brier: `5x4F ${repGrpL2.meanAuc.toFixed(3)} -> ${repSibLin.meanAuc.toFixed(3)}`,
-      rationale: 'Drops raw sibling counts in GBDT & redundant negative flag in LogReg (2 features vs 3); GBDT keeps inner 5F OOF to avoid within-group LOO leakage.',
-    },
-    {
-      target: 'cohort',
-      feature: '75/25 LogReg + 3-bag Newton GBDT ensemble',
-      decision: 'UPGRADE',
-      cv4_metric: `4F ${cohFinal.auc.toFixed(3)} (Brier ${cohFinal.brier.toFixed(4)})`,
-      loocv_or_brier: `5x4F ${repFinal.meanAuc.toFixed(3)} (grp ${grpFinal.meanAuc.toFixed(3)})`,
-      rationale: 'Depth-2 Newton GBDT with inner 5F OOF encoding lifts 5x4F AUC (both with & without sibling features).',
+      cv4_metric: `5x4F ${repV2.meanAuc.toFixed(3)} -> ${repGrpL2.meanAuc.toFixed(3)}`,
+      loocv_or_brier: `Root-Grp ${grpV2.meanAuc.toFixed(3)} -> ${grpGrpL2.meanAuc.toFixed(3)}`,
+      rationale: 'Lower core penalty preserves age-spline signal while stronger one-hot penalty curbs chain variance.',
     },
     {
       target: 'cohort',
       feature: 'Whole-snapshot suite size, label-free (core track)',
       decision: 'UPGRADE',
-      cv4_metric: `core 5x4F ${coreV4R.meanAuc.toFixed(3)} (was ${coreOldR.meanAuc.toFixed(3)})`,
-      loocv_or_brier: `core root-grouped ${coreV4G.meanAuc.toFixed(3)} (was ${coreOldG.meanAuc.toFixed(3)})`,
-      rationale: 'Train-fold counts shrank suite size for held-out rows and zeroed it when a whole suite is held out; counting every snapshot row uses no labels and removes that mismatch.',
+      cv4_metric: `Core 5x4F ${coreOldR.meanAuc.toFixed(3)} -> ${coreV4R.meanAuc.toFixed(3)}`,
+      loocv_or_brier: `Core Root-Grp ${coreOldG.meanAuc.toFixed(3)} -> ${coreV4G.meanAuc.toFixed(3)}`,
+      rationale: 'Counting suite size across the full snapshot uses no token labels and fixes train/test suite shrinkage.',
     },
     {
       target: 'cohort',
-      feature: 'Suite lineage maturity/scale (1A) + entity/receipt lexicon (2B) bundle (core track)',
+      feature: 'Parent-suite lineage maturity/scale + entity/receipt naming flags (7 label-free)',
       decision: 'UPGRADE',
-      cv4_metric: `core 5x4F ${coreV4R.meanAuc.toFixed(3)} -> ${repNoSibEns.meanAuc.toFixed(3)} (Bd ${repNoSibEns.meanBd.toFixed(3)})`,
-      loocv_or_brier: `core grp ${coreV4G.meanAuc.toFixed(3)} -> ${grpNoSibEns.meanAuc.toFixed(3)} (Bd_G ${grpNoSibEns.meanBd.toFixed(3)})`,
-      rationale: '7 label-free features (parent suite max-age/OG/TVL + service/white-label/receipt/standalone flags) pass the >=+0.0050 bundle gate 10/10 on paired D across R, G, Bd_R & Bd_G.',
+      cv4_metric: `Core 5x4F ${coreV4R.meanAuc.toFixed(3)} -> ${repNoSibEns.meanAuc.toFixed(3)} (Bd ${repNoSibEns.meanBd.toFixed(3)})`,
+      loocv_or_brier: `Core Root-Grp ${coreV4G.meanAuc.toFixed(3)} -> ${grpNoSibEns.meanAuc.toFixed(3)} (Bd ${grpNoSibEns.meanBd.toFixed(3)})`,
+      rationale: 'Label-free suite maturity/TVL and service-entity/receipt naming flags lift both stratified and unseen-suite AUC.',
     },
     {
       target: 'cohort',
-      feature: 'Gated two-model blend (core when 0 train siblings, full w=1 when >=1)',
+      feature: 'Compact 2-feature sibling encoding + 75/25 LogReg/Newton-GBDT blend',
       decision: 'UPGRADE',
-      cv4_metric: `root-grouped ${grpUngated.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)}`,
-      loocv_or_brier: `5x4F ${repUngated.meanAuc.toFixed(3)} -> ${repFinal.meanAuc.toFixed(3)} (Bd ${repFinal.meanBd.toFixed(3)})`,
-      rationale: 'Routes unseen suites and singletons to the core model while keeping full sibling signal when >=1 labeled sibling is in train (w*=1 selected on mixed-exposure CV logloss).',
+      cv4_metric: `5x4F ${repGrpL2.meanAuc.toFixed(3)} -> ${repSibLin.meanAuc.toFixed(3)} -> ${repFinal.meanAuc.toFixed(3)}`,
+      loocv_or_brier: `Root-Grp ${grpSibLin.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)} (Brier ${repFinal.meanBrier.toFixed(4)})`,
+      rationale: 'Inner 5-fold OOF sibling encoding prevents within-suite leakage; 3-bag depth-2 Newton GBDT adds nonlinear lift.',
     },
     {
       target: 'cohort',
-      feature: 'Cross-fitted board scoring (K=10 x 10 partitions)',
+      feature: 'Gated two-model blend (core when 0 train siblings, full when >=1)',
       decision: 'UPGRADE',
-      cv4_metric: `in-sample retraining inflates AUC by +${(avg(inAuc) - avg(outAuc)).toFixed(3)}`,
-      loocv_or_brier: `board scores ${(avg(shifts) * 100).toFixed(1)}pp, rank rho ${avg(rhos).toFixed(3)}`,
-      rationale: 'Scoring a row with a model trained on its own label-0 pushes board rows down; every row is now scored only by models that never saw it, as the CV validates.',
+      cv4_metric: `5x4F ${repUngated.meanAuc.toFixed(3)} -> ${repFinal.meanAuc.toFixed(3)} (Bd ${repFinal.meanBd.toFixed(3)})`,
+      loocv_or_brier: `Root-Grp ${grpUngated.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)} (Bd ${grpFinal.meanBd.toFixed(3)})`,
+      rationale: 'Routes unseen suites and singletons to the label-free core model while keeping sibling signal when observed.',
     },
     {
       target: 'cohort',
-      feature: 'Round 2 dropped: wrapper slopes (1B), Zipf chains (2A), chain-beta (2C), offset GBDT (R2-3), pairwise ranker (R2-4), orth sibling (R2-5), val suite-TVL/mp1 (R2-6)',
+      feature: 'Cross-fitted board scoring (K=10 folds x 10 partitions)',
+      decision: 'UPGRADE',
+      cv4_metric: `Removes +${(avg(inAuc) - avg(outAuc)).toFixed(3)} in-sample AUC bias`,
+      loocv_or_brier: `Board shift ${(avg(shifts) * 100).toFixed(1)}pp, rank rho ${avg(rhos).toFixed(3)}`,
+      rationale: 'Every board row is scored only by models that never trained on its label, matching held-out CV calibration.',
+    },
+    {
+      target: 'cohort',
+      feature: 'Rejected alternatives (wrapper slopes, chain-simplex/beta, pairwise ranker, target-leak fields)',
       decision: 'DROP',
-      cv4_metric: 'failed pre-set gates on paired D / LOOCV',
-      loocv_or_brier: 'no accepted lift over 1A+2B + gated full',
-      rationale: 'Each candidate was benchmarked on paired 10-seed D (or peer LOOCV/4F for R2-6) and rejected when missing its gate; only 1A+2B cleared the bundle gate cleanly.',
-    },
-    {
-      target: 'cohort',
-      feature: 'Non-linear TVL/age interactions & gecko/symbol',
-      decision: 'DROP',
-      cv4_metric: `5x4F <= ${repV2.meanAuc.toFixed(3)} (no gain)`,
-      loocv_or_brier: 'gecko/symbol = target leak',
-      rationale: 'Quadratic TVL, cat-rel TVL & interactions did not beat repeated CV; gecko_id/symbol define the label.',
+      cv4_metric: 'No net lift on repeated 5x4F CV',
+      loocv_or_brier: 'Failed unseen-suite CV or LOOCV',
+      rationale: 'Wrapper slope terms, chain-flow features, pairwise ranking, orthogonal residuals, and suite-TVL peer scaling were rejected on held-out CV; gecko_id/symbol excluded as target leaks.',
     },
   ];
 
@@ -2337,11 +2445,16 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     version: MODEL_VERSION,
     knobs,
     beta: roundTo(core.beta, 4),
+    beta_se: betaSe,
+    beta_ci90: betaCi90,
     ref_tvl_usd: Math.round(core.refTvl),
     var_ln_tvl: roundTo(core.varLnTvl, 4),
     global_log_alpha: roundTo(core.globalLogAlpha, 6),
     global_mult_at_ref: roundTo(globalMultAtRef, 4),
+    global_mult_se: globalMultSe,
+    global_mult_ci90: globalMultCi90,
     global_raw_median_ratio: roundTo(globalRawMedian, 4),
+    boot_replicates: BOOT_REPLICATES,
     p10_norm_z: roundTo(p10NormZ, 4),
     p90_norm_z: roundTo(p90NormZ, 4),
     category_multiples: categoryMultiples,
@@ -2358,6 +2471,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       train_slugs: fullTrainSlugs,
       crossfit_logit: crossfitLogit,
     },
+    boot_cores: bootCores,
     validation: {
       peer_count: peers.length,
       cohort_count: cohortSet.length,
@@ -2584,12 +2698,88 @@ function fmtUsdRange(lo: number, hi: number): string {
   return `${f(lo)}-${f(hi)}`;
 }
 
-function targetCapitalUsd(tvlUsd: number): number {
-  if (tvlUsd >= 2_000_000_000) return 400;
-  if (tvlUsd >= 500_000_000) return 250;
-  if (tvlUsd >= 100_000_000) return 150;
-  if (tvlUsd >= 25_000_000) return 100;
-  return 50;
+function fmtShortUsd(n: number): string {
+  if (n < 0.1) return '$<0.10';
+  if (n < 10) return `$${n.toFixed(2)}`;
+  if (n < 1e3) return `$${Math.round(n)}`;
+  if (n < 1e6) return `$${(n / 1e3).toFixed(1)}K`;
+  return `$${(n / 1e6).toFixed(2)}M`;
+}
+
+function poss(name: string): string {
+  return /[sS]$/.test(name) ? `${name}'` : `${name}'s`;
+}
+
+function isHighFeeChain(chain: string): boolean {
+  const lc = chain.toLowerCase();
+  return lc === 'ethereum' || lc === 'bitcoin';
+}
+
+function collateralFor(chain: string): string {
+  const lc = chain.toLowerCase();
+  if (lc === 'tron') return 'USDT or TRX';
+  if (lc === 'solana') return 'USDC or SOL';
+  if (lc === 'bitcoin') return 'BTC';
+  if (lc === 'sui') return 'USDC or SUI';
+  if (lc === 'aptos') return 'USDC or APT';
+  if (lc === 'ton') return 'USDT or TON';
+  if (lc === 'bittensor') return 'TAO';
+  if (lc === 'stellar') return 'USDC or XLM';
+  if (lc === 'near') return 'USDC or NEAR';
+  return 'USDC or ETH';
+}
+
+function selectFarmChains(chains: readonly string[], preferred?: string): { primary: string; secondary: string } {
+  if (chains.length === 0) return { primary: 'its primary chain', secondary: 'its primary chain' };
+  let primary = chains[0]!;
+  if (preferred && chains.includes(preferred)) {
+    primary = preferred;
+  } else if (chains.length >= 2 && isHighFeeChain(chains[0]!)) {
+    primary = chains.find((c) => !isHighFeeChain(c)) ?? chains[0]!;
+  }
+  const secondary =
+    chains.find((c) => c !== primary && !isHighFeeChain(c)) ?? chains.find((c) => c !== primary) ?? primary;
+  return { primary, secondary };
+}
+
+type CatFam =
+  | 'curator'
+  | 'lending'
+  | 'dex'
+  | 'perp'
+  | 'basis'
+  | 'rwa'
+  | 'prediction'
+  | 'yield'
+  | 'staking'
+  | 'chain'
+  | 'payments'
+  | 'other';
+
+function catFamily(category: string | null): CatFam {
+  const c = (category ?? '').toLowerCase();
+  if (c.includes('curator') || c.includes('allocator')) return 'curator';
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'lending';
+  if (c.includes('dex') || c.includes('liquidity') || c.includes('otc')) return 'dex';
+  if (c.includes('derivative') || c.includes('perpetual')) return 'perp';
+  if (c.includes('basis')) return 'basis';
+  if (c.includes('rwa')) return 'rwa';
+  if (c.includes('prediction')) return 'prediction';
+  if (c.includes('yield') || c.includes('farm') || c.includes('cedefi') || c.includes('index') || c.includes('governance')) {
+    return 'yield';
+  }
+  if (c.includes('restak') || c.includes('staking') || c.includes('stable') || c.includes('btc')) return 'staking';
+  if (c === 'chain' || c.includes('bridge')) return 'chain';
+  if (c.includes('payment') || c.includes('card')) return 'payments';
+  return 'other';
+}
+
+function targetCapitalUsd(tvlUsd: number, primaryChain: string): number {
+  const base = tvlUsd >= 2e9 ? 400 : tvlUsd >= 5e8 ? 250 : tvlUsd >= 1e8 ? 150 : tvlUsd >= 25e6 ? 100 : 50;
+  const lc = primaryChain.toLowerCase();
+  if (lc === 'ethereum') return Math.max(base, 400);
+  if (lc === 'bitcoin') return Math.max(base, 250);
+  return base;
 }
 
 function targetHoldDays(ageDays: number | null): number {
@@ -2599,154 +2789,315 @@ function targetHoldDays(ageDays: number | null): number {
   return 45;
 }
 
-function primaryActionCopy(p: SnapshotProtocol, capital: number, chain: string): string {
-  const c = (p.category ?? '').toLowerCase();
-  const n = p.name;
-  if (c.includes('curator') || c.includes('allocator')) {
-    return `Deposit $${capital} of USDC or blue-chip collateral into a curated ${n} vault on ${chain} and hold the vault receipt shares.`;
+function primaryActionCopy(fam: CatFam, name: string, capital: number, chain: string): string {
+  const col = collateralFor(chain);
+  const pn = poss(name);
+  switch (fam) {
+    case 'curator':
+      return `Deposit $${capital} ${col} into a curated ${name} vault on ${chain}; hold receipt shares. Measured: share-price accrual & vault balance-days.`;
+    case 'lending':
+      return `Supply $${capital} ${col} collateral on ${name} (${chain}, health >2.0). Measured: supply/borrow balance-days & pool utilization.`;
+    case 'dex':
+      return `LP $${capital} in ${pn} top ${chain} pool (balanced major pair). Measured: LP time-in-range & routed swap fee volume.`;
+    case 'perp':
+      return `Deposit $${capital} USDC margin on ${name} (${chain}) with low-leverage (1-2x) hedged trades. Measured: notional volume & open-interest days.`;
+    case 'basis':
+      return `Deposit $${capital} into ${pn} delta-neutral basis vault on ${chain} and stake receipt. Measured: staked basis balance-days & epoch retention.`;
+    case 'rwa':
+      return `Mint $${capital} of ${pn} yield-bearing RWA token on ${chain} via primary issuance. Measured: minted notional & continuous holding days.`;
+    case 'prediction':
+      return `Fund $${capital} USDC on ${name} (${chain}) across two liquid markets. Measured: settled market volume & unique markets traded.`;
+    case 'yield':
+      return `Deposit $${capital} into ${pn} flagship vault on ${chain} with auto-compounding. Measured: vault share balance-days & harvest cycles.`;
+    case 'staking':
+      return `Stake or mint $${capital} ${col} via ${name} on ${chain}; keep receipt active. Measured: staked/minted balance-days & pool usage.`;
+    case 'chain': {
+      const t = name.toLowerCase() === chain.toLowerCase() ? name : `${name} (${chain})`;
+      return `Bridge or mint $${capital} USDC onto ${t} and deploy into a core native pool. Measured: bridged inflow & native app tx count.`;
+    }
+    case 'payments':
+      return `Load $${capital} into ${name} (${chain}) and route regular transfers/settlements. Measured: settled transfer volume & active epochs.`;
+    default:
+      return `Commit $${capital} into ${pn} active cover or core pool on ${chain}. Measured: active capital-days & epoch participation.`;
   }
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
-    return `Supply $${capital} of USDC or ETH collateral to ${n} on ${chain} and maintain a healthy collateral ratio above 200%.`;
-  }
-  if (c.includes('dex') || c.includes('liquidity')) {
-    return `Provide $${capital} into ${n}'s highest-volume pool on ${chain} using a balanced stable or major-asset pair.`;
-  }
-  if (c.includes('derivative') || c.includes('perpetual')) {
-    return `Deposit $${capital} of USDC margin into ${n} on ${chain} and open a low-leverage (1-2x) delta-managed position.`;
-  }
-  if (c.includes('basis')) {
-    return `Mint or deposit $${capital} into ${n}'s delta-neutral basis vault on ${chain} and keep the receipt token staked.`;
-  }
-  if (c.includes('rwa')) {
-    return `Mint or acquire $${capital} of ${n}'s yield-bearing RWA instrument on ${chain} through its primary issuance interface.`;
-  }
-  if (c.includes('prediction')) {
-    return `Fund $${capital} of USDC on ${n} (${chain}) and take measured positions across two liquid markets to register active volume.`;
-  }
-  if (c.includes('yield') || c.includes('farm') || c.includes('cedefi')) {
-    return `Deposit $${capital} into ${n}'s flagship strategy vault on ${chain} and leave rewards auto-compounding.`;
-  }
-  if (c.includes('restak') || c.includes('staking')) {
-    return `Delegate $${capital} of the native staking asset through ${n} on ${chain} and hold the delegation receipt.`;
-  }
-  if (c.includes('stable') || c.includes('btc')) {
-    return `Mint or wrap $${capital} via ${n} on ${chain} and keep the minted asset active in its native pool.`;
-  }
-  if (c.includes('payment') || c.includes('card')) {
-    return `Load $${capital} into ${n} on ${chain} and route routine transfers or settlement activity through your dedicated account.`;
-  }
-  if (c.includes('insurance')) {
-    return `Underwrite or purchase $${capital} of active cover on ${n} (${chain}) for a full coverage epoch.`;
-  }
-  if (c.includes('bridge')) {
-    return `Bridge $${capital} of USDC through ${n} to ${chain} and deploy the bridged balance in a native pool.`;
-  }
-  return `Deposit $${capital} of USDC into ${n}'s core product on ${chain} and maintain the open position across snapshots.`;
 }
 
-function secondaryActionCopy(p: SnapshotProtocol, secondaryCapital: number, primaryChain: string): string {
-  if (p.chains.length >= 2) {
-    const secondChain = p.chains[1]!;
-    return `Deploy a second $${secondaryCapital} position on ${p.name}'s ${secondChain} deployment (it spans ${p.chains.length} chains) to qualify for multi-chain weighting.`;
+function secondaryActionCopy(
+  fam: CatFam,
+  name: string,
+  chains: readonly string[],
+  subCap: number,
+  primary: string,
+  secondary: string,
+): { action: string; useSecondaryChain: boolean } {
+  const pn = poss(name);
+  if (chains.length >= 2 && secondary !== primary && (!isHighFeeChain(secondary) || subCap >= 150)) {
+    return {
+      action: `Deploy $${subCap} on ${pn} ${secondary} deployment (${chains.length} chains live) for cross-chain weighting without L1 fee drag.`,
+      useSecondaryChain: true,
+    };
   }
-  const c = (p.category ?? '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
-    return `Borrow $${secondaryCapital} against your ${p.name} collateral on ${primaryChain} and repay half after 7 days to record two-sided credit usage.`;
+  switch (fam) {
+    case 'lending':
+      return { action: `Borrow $${subCap} against ${name} collateral on ${primary}; repay half after 7d for two-sided credit usage.`, useSecondaryChain: false };
+    case 'dex':
+      return { action: `Route two swaps totaling ~$${subCap} on ${name} (${primary}) alongside your LP to log active taker volume.`, useSecondaryChain: false };
+    case 'perp':
+      return { action: `Allocate $${subCap} to ${pn} backstop vault on ${primary} or fill 3 post-only limit orders for maker depth.`, useSecondaryChain: false };
+    case 'curator':
+    case 'yield':
+    case 'basis':
+      return { action: `Split $${subCap} into a second ${name} vault or boosted pool on ${primary} for multi-strategy depth.`, useSecondaryChain: false };
+    case 'prediction':
+      return { action: `Post $${subCap} of resting limit orders on an open ${name} book (${primary}) for maker credit.`, useSecondaryChain: false };
+    case 'chain':
+      return { action: `Route ~$${subCap} through a second native dApp on ${primary} to build contract diversity on ${name}.`, useSecondaryChain: false };
+    case 'payments':
+      return { action: `Send two scheduled transfers (~$${subCap} total) in separate weeks on ${name} (${primary}) for recurring flow.`, useSecondaryChain: false };
+    default:
+      return { action: `Deploy an auxiliary $${subCap} tranche in a secondary ${name} pool on ${primary} for non-passive usage.`, useSecondaryChain: false };
   }
-  if (c.includes('dex') || c.includes('liquidity')) {
-    return `Execute two organic swaps totaling ~$${secondaryCapital} on ${p.name} (${primaryChain}) in addition to your LP deposit to register router volume.`;
-  }
-  if (c.includes('derivative') || c.includes('perpetual')) {
-    return `Allocate $${secondaryCapital} into ${p.name}'s liquidity/backstop vault on ${primaryChain} or complete 3 limit orders to diversify activity.`;
-  }
-  if (c.includes('curator') || c.includes('allocator') || c.includes('yield') || c.includes('basis')) {
-    return `Split $${secondaryCapital} into a second ${p.name} strategy or lock-boosted vault on ${primaryChain} to avoid single-pool concentration.`;
-  }
-  if (c.includes('prediction')) {
-    return `Provide $${secondaryCapital} of limit-order liquidity on an open ${p.name} market book on ${primaryChain} to earn maker activity credit.`;
-  }
-  return `Complete one secondary feature interaction (~$${secondaryCapital} swap, stake, or governance vote) inside ${p.name} on ${primaryChain} to establish non-passive usage.`;
 }
 
-function cadenceCopy(p: SnapshotProtocol, primaryChain: string, holdWeeks: number): string {
-  const momentum = p.change_7d;
+function cadenceCopy(
+  fam: CatFam,
+  name: string,
+  primary: string,
+  cadenceCount: number,
+  isBiweekly: boolean,
+  momentum: number | null,
+): string {
+  const verb =
+    fam === 'dex'
+      ? 'rebalance LP or log 1 swap'
+      : fam === 'lending'
+        ? 'check health & top up/repay'
+        : fam === 'perp'
+          ? 'roll margin or place 1 limit trade'
+          : fam === 'payments'
+            ? 'route 1 organic transfer'
+            : fam === 'prediction'
+              ? 'refresh 1 open market position'
+              : 'compound or log 1 qualifying tx';
+  const freq = isBiweekly
+    ? `Batch 1 check-in every 2 wks (${cadenceCount} L1 txs)`
+    : `Run 1 weekly check-in (${cadenceCount} wks)`;
   const note =
     momentum !== null && momentum > 5
-      ? `TVL rose +${momentum.toFixed(1)}% over 7d, so weekly consistency matters as competition grows.`
+      ? `TVL +${momentum.toFixed(1)}% (7d): steady epochs protect share.`
       : momentum !== null && momentum < -5
-        ? `TVL fell ${momentum.toFixed(1)}% over 7d; verify pool health first, as lower TVL can raise share per dollar.`
-        : `TVL is steady over 7d, favoring calm weekly compounding over high-turnover churn.`;
-  return `Run one qualifying check-in per week for ${holdWeeks} weeks on ${p.name} (${primaryChain}) — compound rewards, rebalance, or log one organic tx. ${note}`;
+        ? `TVL ${momentum.toFixed(1)}% (7d): check pool health; lower TVL lifts share/$.`
+        : `TVL steady (7d): calm compounding beats churn.`;
+  return `${freq} on ${name} (${primary}): ${verb}. ${note}`;
+}
+
+function auditCopy(fam: CatFam, name: string, primary: string, ageDays: number | null): string {
+  const pn = poss(name);
+  const season =
+    ageDays === null
+      ? 'check active season cutoffs'
+      : ageDays < 180
+        ? 'early protocol: verify unbroken Season 1 rules'
+        : 'established: confirm current epoch thresholds';
+  const check =
+    fam === 'curator' || fam === 'yield'
+      ? 'audit vault share-price NAV & curator fee drag'
+      : fam === 'lending'
+        ? 'audit borrow APR, >2.0 health & bad-debt notices'
+        : fam === 'dex'
+          ? 'compare fee APR vs IL & active tick range'
+          : fam === 'perp'
+            ? 'check funding drift & wash-trade exclusions'
+            : fam === 'basis'
+              ? 'monitor basis spread & redemption queue'
+              : fam === 'rwa'
+                ? 'verify proof-of-reserves & KYC redemption rules'
+                : fam === 'prediction'
+                  ? 'review market resolution & volume rules'
+                  : fam === 'payments'
+                    ? 'verify transfer fees & eligible settlement volume'
+                    : fam === 'chain'
+                      ? 'check bridge finality & eligible native dApps'
+                      : 'audit validator uptime & unbonding terms';
+  return `Log wallet & ${primary} tx hashes; ${check} in ${pn} docs (${season}).`;
+}
+
+function exitCopy(fam: CatFam, name: string, primary: string, highFee: boolean): string {
+  const unwind =
+    fam === 'lending'
+      ? 'repay debt before withdrawing collateral'
+      : fam === 'dex'
+        ? 'pull LP & claim swap fees'
+        : fam === 'perp'
+          ? 'close perps & withdraw USDC margin'
+          : fam === 'rwa' || fam === 'basis'
+            ? 'queue epoch redemption & claim underlying'
+            : fam === 'prediction'
+              ? 'settle markets & cancel open orders'
+              : fam === 'payments'
+                ? 'settle transfers & withdraw channel balance'
+                : fam === 'chain'
+                  ? 'unwind native dApps & bridge funds out'
+                  : 'redeem receipt shares & withdraw principal';
+  const gasTip = highFee ? 'batch off-peak (<15 gwei)' : `unwind on ${primary}`;
+  return `If ${name} announces a claim, verify URL only via official channels, ${unwind} (${gasTip}), revoke approvals, and never pay upfront claim fees.`;
+}
+
+export function computeFarmEconomics(
+  tvlUsd: number,
+  impliedValueUsd: number,
+  cohortTokenRate: number,
+  totalCapital: number,
+  holdDays: number,
+  estGasMin: number,
+  estGasMax: number,
+  scenarioPoolPct = 5,
+): {
+  ppm: number;
+  est_gas_mid_usd: number;
+  gas_drag_pct: number;
+  scenario_pool_pct: number;
+  est_pool_usd: number;
+  pro_rata_gross_usd: number;
+  pro_rata_ev_usd: number;
+  breakeven_cap_usd: number;
+  roi_ev_per_gas: number;
+  verdict: string;
+} {
+  const denomTvl = Math.max(tvlUsd, totalCapital);
+  const ppm = (totalCapital / denomTvl) * 1_000_000;
+  const estPoolUsd = Math.round(impliedValueUsd * (scenarioPoolPct / 100));
+  const timeWeight = holdDays / 180;
+  const yieldPerDollar = (estPoolUsd / denomTvl) * timeWeight;
+  const proRataGross = roundTo(totalCapital * yieldPerDollar, 2);
+  const proRataEv = roundTo(proRataGross * cohortTokenRate, 2);
+  const gasMid = roundTo((estGasMin + estGasMax) / 2, 2);
+  const gasDragPct = roundTo((gasMid / Math.max(1, totalCapital)) * 100, 1);
+  const evPerDollar = yieldPerDollar * cohortTokenRate;
+  const breakevenCap = evPerDollar > 1e-12 ? Math.min(100_000_000, Math.ceil(gasMid / evPerDollar)) : 100_000_000;
+  const roiEv = gasMid > 0 ? roundTo(proRataEv / gasMid, 2) : 0;
+  const verdict =
+    proRataEv >= gasMid
+      ? '+EV at size'
+      : breakevenCap <= 10_000
+        ? `Scale >=${fmtShortUsd(breakevenCap)}`
+        : 'Skip at size';
+  return {
+    ppm,
+    est_gas_mid_usd: gasMid,
+    gas_drag_pct: gasDragPct,
+    scenario_pool_pct: scenarioPoolPct,
+    est_pool_usd: estPoolUsd,
+    pro_rata_gross_usd: proRataGross,
+    pro_rata_ev_usd: proRataEv,
+    breakeven_cap_usd: breakevenCap,
+    roi_ev_per_gas: roiEv,
+    verdict,
+  };
 }
 
 /**
- * Generate a concrete 7-step farm plan and explicit campaign economics derived strictly
- * from the protocol's snapshot fields (category, chains, TVL, 7d change, age).
+ * Generate a concrete 7-step farm plan and explicit pro-rata campaign economics derived strictly
+ * from the protocol's snapshot fields (category, chains, TVL, 7d change, age, implied value, cohort odds).
  */
 export function buildFarmPlan(
   p: SnapshotProtocol,
   ageDays: number | null,
+  impliedValueUsd: number,
+  cohortTokenRate: number,
+  scenarioPoolPct = 5,
+  preferredChain?: string,
 ): { economics: FarmEconomics; steps: FarmStepDetail[] } {
-  const primaryChain = p.chains.length > 0 ? p.chains[0]! : 'its primary chain';
-  const secondChain = p.chains.length >= 2 ? p.chains[1]! : primaryChain;
+  const { primary: primaryChain, secondary: secondChain } = selectFarmChains(p.chains, preferredChain);
+  const highFee = isHighFeeChain(primaryChain);
   const gas = chainGasProfile(primaryChain);
-  const secondGas = chainGasProfile(secondChain);
-  const capital = targetCapitalUsd(p.tvl_usd);
+  const fam = catFamily(p.category);
+  const capital = targetCapitalUsd(p.tvl_usd, primaryChain);
   const secondaryCapital = Math.max(25, Math.round((capital * 0.3) / 5) * 5);
   const totalCapital = capital + secondaryCapital;
   const holdDays = targetHoldDays(ageDays);
   const holdWeeks = Math.ceil(holdDays / 7);
-  const weeklyMinTotal = roundTo(gas.weeklyMin * holdWeeks, 2);
-  const weeklyMaxTotal = roundTo(gas.weeklyMax * holdWeeks, 2);
-  const estGasMin = roundTo(gas.setupMin + gas.txMin + secondGas.txMin + weeklyMinTotal + gas.txMin * 1.5, 2);
-  const estGasMax = roundTo(gas.setupMax + gas.txMax + secondGas.txMax + weeklyMaxTotal + gas.txMax * 1.5, 2);
+  const isBiweekly = highFee;
+  const cadenceCount = isBiweekly ? Math.max(3, Math.ceil(holdDays / 14)) : holdWeeks;
+  const cadenceLabel = isBiweekly ? 'Biweekly L1 Batch' : 'Weekly Cadence';
+
+  const depth = secondaryActionCopy(fam, p.name, p.chains, secondaryCapital, primaryChain, secondChain);
+  const depthGas = depth.useSecondaryChain ? chainGasProfile(secondChain) : gas;
+  const cadMinTotal = roundTo(gas.weeklyMin * cadenceCount, 2);
+  const cadMaxTotal = roundTo(gas.weeklyMax * cadenceCount, 2);
+  const estGasMin = roundTo(gas.setupMin + gas.txMin + depthGas.txMin + cadMinTotal + gas.txMin * 1.5, 2);
+  const estGasMax = roundTo(gas.setupMax + gas.txMax + depthGas.txMax + cadMaxTotal + gas.txMax * 1.5, 2);
   const totalGasBand = fmtUsdRange(estGasMin, estGasMax);
-  const weeklyTotalBand = fmtUsdRange(weeklyMinTotal, weeklyMaxTotal);
-  const claimExitBand = fmtUsdRange(gas.txMin * 1.5, gas.txMax * 1.5);
-  const ageLabel = ageDays === null ? 'unreported listing age' : `${ageDays}d tracked without a recorded token`;
+  const cadBand = fmtUsdRange(cadMinTotal, cadMaxTotal);
+  const exitBand = fmtUsdRange(gas.txMin * 1.5, gas.txMax * 1.5);
+
+  const econ = computeFarmEconomics(
+    p.tvl_usd,
+    impliedValueUsd,
+    cohortTokenRate,
+    totalCapital,
+    holdDays,
+    estGasMin,
+    estGasMax,
+    scenarioPoolPct,
+  );
+  const ppmStr = econ.ppm >= 10 ? econ.ppm.toFixed(1) : econ.ppm >= 1 ? econ.ppm.toFixed(2) : econ.ppm.toFixed(3);
+  const ageReason =
+    ageDays === null
+      ? 'unreported age -> 60d standard season window'
+      : ageDays < 180
+        ? `${ageDays}d young -> 90d early-season window`
+        : ageDays >= 540
+          ? `${ageDays}d mature -> 45d single-epoch window`
+          : `${ageDays}d mid-stage -> 60d multi-epoch window`;
+  const walletNote = highFee
+    ? `batch L1 funding off-peak to hold gas drag at ~${econ.gas_drag_pct}%`
+    : p.chains.length >= 2 && isHighFeeChain(p.chains[0]!)
+      ? `routed to low-fee ${primaryChain} over ${p.chains[0]!} (~${econ.gas_drag_pct}% gas drag)`
+      : `keeping campaign gas drag at ~${econ.gas_drag_pct}%`;
 
   const rawSteps: { phase: string; action: string; cost: string; time: string }[] = [
     {
       phase: 'Wallet Setup',
-      action: `Create a dedicated fresh wallet for ${p.name}, fund it from a clean source on ${primaryChain} with $${totalCapital} principal plus a ${totalGasBand} full-campaign gas buffer, and store recovery offline.`,
-      cost: `${gas.setup} setup + ${totalGasBand} total campaign gas reserve`,
+      action: `Create a fresh wallet for ${p.name}, fund $${totalCapital} principal + ${totalGasBand} gas reserve on ${primaryChain} (${walletNote}), and store recovery offline.`,
+      cost: `${gas.setup} setup + ${totalGasBand} campaign gas`,
       time: '10 min day 0',
     },
     {
       phase: 'Core Position',
-      action: primaryActionCopy(p, capital, primaryChain),
+      action: primaryActionCopy(fam, p.name, capital, primaryChain),
       cost: `$${capital} principal + ${gas.tx} entry tx`,
       time: '15 min day 0',
     },
     {
       phase: 'Depth Signal',
-      action: secondaryActionCopy(p, secondaryCapital, primaryChain),
-      cost: `$${secondaryCapital} secondary capital + ${secondGas.tx} tx`,
+      action: depth.action,
+      cost: `$${secondaryCapital} secondary + ${depthGas.tx} tx`,
       time: '10 min day 1-7',
     },
     {
-      phase: 'Weekly Cadence',
-      action: cadenceCopy(p, primaryChain, holdWeeks),
-      cost: `${gas.weekly} (${weeklyTotalBand} across ${holdWeeks} wks)`,
-      time: `10 min/wk x ${holdWeeks} wks`,
+      phase: cadenceLabel,
+      action: cadenceCopy(fam, p.name, primaryChain, cadenceCount, isBiweekly, p.change_7d),
+      cost: `${cadBand} (${cadenceCount} ${isBiweekly ? 'biweekly' : 'weekly'} txs)`,
+      time: isBiweekly ? `10 min/2wk x ${cadenceCount}` : `10 min/wk x ${cadenceCount} wks`,
     },
     {
-      phase: 'Hold Window',
-      action: `Keep $${totalCapital} total working capital active on ${p.name} across ${holdDays} days (${ageLabel}) so multi-epoch snapshots record durable participation.`,
-      cost: `$${totalCapital} locked capital ($0 protocol fee; ${totalGasBand} all-in gas)`,
-      time: `${holdDays} days minimum (${holdWeeks} wks)`,
+      phase: 'Hold & Economics',
+      action: `Hold $${totalCapital} (${ppmStr} ppm of TVL) for ${holdDays}d (${ageReason}). Under a ${scenarioPoolPct}% TGE pool scenario (not a forecast), pro-rata is ~${fmtShortUsd(econ.pro_rata_gross_usd)} gross / ~${fmtShortUsd(econ.pro_rata_ev_usd)} EV vs ${totalGasBand} gas (break-even ~${fmtShortUsd(econ.breakeven_cap_usd)}; ${econ.verdict}).`,
+      cost: `$${totalCapital} locked (${totalGasBand} gas, ${econ.gas_drag_pct}% drag)`,
+      time: `${holdDays}d min (${holdWeeks} wks)`,
     },
     {
-      phase: 'Points Audit',
-      action: `Log wallet address, ${primaryChain} tx hashes, and entry dates; inspect ${p.name}'s official docs/points rules before unwinding to confirm season cutoffs and minimum thresholds.`,
-      cost: '$0 gas (off-chain verification)',
-      time: `10 min biweekly + pre-exit (day ${holdDays})`,
+      phase: 'Risk & Points Audit',
+      action: auditCopy(fam, p.name, primaryChain, ageDays),
+      cost: '$0 gas (off-chain audit)',
+      time: `10 min biweekly + day ${holdDays}`,
     },
     {
-      phase: 'Claim Hygiene',
-      action: `If ${p.name} announces a token distribution, verify the claim URL only via official channels, claim and unwind principal, revoke stale approvals, and never pay an upfront claim fee.`,
-      cost: `${claimExitBand} exit/claim/revoke gas ($0 upfront fee)`,
-      time: '15 min at exit or TGE',
+      phase: 'Exit & Claim Hygiene',
+      action: exitCopy(fam, p.name, primaryChain, highFee),
+      cost: `${exitBand} exit/claim/revoke ($0 upfront)`,
+      time: '15 min at exit/TGE',
     },
   ];
 
@@ -2766,6 +3117,9 @@ export function buildFarmPlan(
   return {
     economics: {
       primary_chain: primaryChain,
+      secondary_chain: depth.useSecondaryChain ? secondChain : primaryChain,
+      cadence_label: cadenceLabel,
+      cadence_count: cadenceCount,
       capital_usd: capital,
       secondary_capital_usd: secondaryCapital,
       total_capital_usd: totalCapital,
@@ -2773,9 +3127,59 @@ export function buildFarmPlan(
       hold_weeks: holdWeeks,
       est_gas_min_usd: estGasMin,
       est_gas_max_usd: estGasMax,
+      est_gas_mid_usd: econ.est_gas_mid_usd,
+      gas_drag_pct: econ.gas_drag_pct,
+      scenario_pool_pct: econ.scenario_pool_pct,
+      est_pool_usd: econ.est_pool_usd,
+      pro_rata_gross_usd: econ.pro_rata_gross_usd,
+      pro_rata_ev_usd: econ.pro_rata_ev_usd,
+      breakeven_cap_usd: econ.breakeven_cap_usd,
+      roi_ev_per_gas: econ.roi_ev_per_gas,
+      verdict: econ.verdict,
     },
     steps,
   };
+}
+
+const MAJOR_SHARED_CHAINS = new Set([
+  'ethereum',
+  'solana',
+  'bitcoin',
+  'base',
+  'arbitrum',
+  'optimism',
+  'polygon',
+  'binance',
+  'avalanche',
+  'sui',
+  'aptos',
+  'ton',
+  'tron',
+  'near',
+  'hyperliquid',
+]);
+
+function detectRowFlags(p: SnapshotProtocol, liveRoots3: ReadonlyMap<string, string>): string[] {
+  const flags: string[] = [];
+  const normName = p.name.toLowerCase();
+  const ch0 = (p.chains[0] ?? '').toLowerCase().split(/\s+/)[0] ?? '';
+  if (
+    p.category === 'Chain' ||
+    (p.chains.length === 1 &&
+      ch0.length >= 4 &&
+      !MAJOR_SHARED_CHAINS.has(ch0) &&
+      (p.slug.includes(ch0) || normName.includes(ch0)))
+  ) {
+    flags.push('own-chain');
+  }
+  if (SERVICE_ENTITY_RE.test(p.name)) {
+    flags.push('service');
+  }
+  const root = p.slug.split('-')[0] ?? '';
+  if (root.length >= 3 && liveRoots3.has(root)) {
+    flags.push(`sib:${liveRoots3.get(root)!}`);
+  }
+  return flags;
 }
 
 /** Build the complete ranked board and dashboard payload from the sealed snapshot. */
@@ -2785,6 +3189,13 @@ export function buildRadarDataset(
 ): { board: BoardRow[]; payload: DashboardPayload } {
   const fitted = fitValuationModel(snapshot, knobs);
   const { candidates, excluded, live } = classifyProtocols(snapshot);
+
+  const liveRoots3 = new Map<string, string>();
+  for (const p of live) {
+    const lbl = p.symbol ?? p.gecko_id ?? p.slug;
+    const tok = p.slug.split('-')[0] ?? '';
+    if (tok.length >= 3 && !liveRoots3.has(tok)) liveRoots3.set(tok, lbl);
+  }
 
   const scored = candidates.map(({ protocol, tier }) => {
     const score = scoreProtocol(protocol, snapshot.as_of, fitted);
@@ -2798,11 +3209,44 @@ export function buildRadarDataset(
       cmpCodeUnit(a.protocol.slug, b.protocol.slug),
   );
 
+  // Compute deterministic bootstrap curve 90% CIs and P10-P90 rank ranges across B replicates.
+  const bootCores = fitted.boot_cores ?? [];
+  const nRows = scored.length;
+  const bootCurvePreds: number[][] = Array.from({ length: nRows }, () => []);
+  const bootRankSamples: number[][] = Array.from({ length: nRows }, () => []);
+  for (let b = 0; b < bootCores.length; b++) {
+    const bc = bootCores[b]!;
+    const vals: { idx: number; val: number; tvl: number; slug: string }[] = new Array(nRows);
+    for (let i = 0; i < nRows; i++) {
+      const p = scored[i]!.protocol;
+      const pr = predictFromCore(p, snapshot.as_of, bc, knobs);
+      bootCurvePreds[i]!.push(pr);
+      vals[i] = { idx: i, val: pr, tvl: p.tvl_usd, slug: p.slug };
+    }
+    vals.sort((a, b2) => b2.val - a.val || b2.tvl - a.tvl || cmpCodeUnit(a.slug, b2.slug));
+    for (let r = 0; r < nRows; r++) {
+      bootRankSamples[vals[r]!.idx]!.push(r + 1);
+    }
+  }
+
   const board: BoardRow[] = scored.map((entry, idx) => {
     const p = entry.protocol;
-    const plan = buildFarmPlan(p, entry.score.age_days);
+    const rank = idx + 1;
+    const imp = entry.score.implied_value_usd;
+    const preds = bootCurvePreds[idx]!;
+    const ranks = bootRankSamples[idx]!;
+    const curveLow =
+      preds.length > 0 ? Math.max(1, Math.min(imp, Math.round(quantile(preds, 0.05)))) : entry.score.value_low_usd;
+    const curveHigh =
+      preds.length > 0 ? Math.max(imp, Math.min(1e14, Math.round(quantile(preds, 0.95)))) : entry.score.value_high_usd;
+    const rankLow = ranks.length > 0 ? Math.max(1, Math.min(rank, Math.round(quantile(ranks, 0.10)))) : rank;
+    const rankHigh = ranks.length > 0 ? Math.max(rank, Math.min(nRows, Math.round(quantile(ranks, 0.90)))) : rank;
+    const plan = buildFarmPlan(p, entry.score.age_days, imp, entry.score.cohort_token_rate, 5);
+    const flags = detectRowFlags(p, liveRoots3);
     return {
-      rank: idx + 1,
+      rank,
+      rank_low: rankLow,
+      rank_high: rankHigh,
       slug: p.slug,
       name: p.name,
       tier: entry.tier,
@@ -2816,11 +3260,14 @@ export function buildRadarDataset(
       symbol: p.symbol,
       token_record: 'records_no_token',
       age_days: entry.score.age_days,
-      implied_value_usd: entry.score.implied_value_usd,
+      implied_value_usd: imp,
       value_low_usd: entry.score.value_low_usd,
       value_high_usd: entry.score.value_high_usd,
+      curve_low_usd: curveLow,
+      curve_high_usd: curveHigh,
       cohort_token_rate: entry.score.cohort_token_rate,
       cohort_weighted_usd: entry.score.cohort_weighted_usd,
+      flags,
       valuation: entry.score.valuation,
       farm_economics: plan.economics,
       farm_steps: plan.steps.map((s) => s.line),
@@ -2829,6 +3276,8 @@ export function buildRadarDataset(
 
   const compactRows: CompactBoardRow[] = board.map((r) => ({
     rank: r.rank,
+    rank_low: r.rank_low,
+    rank_high: r.rank_high,
     slug: r.slug,
     name: r.name,
     tier: r.tier,
@@ -2841,8 +3290,11 @@ export function buildRadarDataset(
     implied_value_usd: r.implied_value_usd,
     value_low_usd: r.value_low_usd,
     value_high_usd: r.value_high_usd,
+    curve_low_usd: r.curve_low_usd,
+    curve_high_usd: r.curve_high_usd,
     cohort_token_rate: r.cohort_token_rate,
     cohort_weighted_usd: r.cohort_weighted_usd,
+    flags: r.flags,
     cat_mult_at_ref: r.valuation.cat_mult_at_ref,
     cat_peer_count: r.valuation.cat_peer_count,
     used_category_fit: r.valuation.used_category_fit,
@@ -2886,8 +3338,36 @@ export function buildRadarDataset(
   const watchlistCount = board.filter((r) => r.tier === 'watchlist').length;
   const earlyCount = board.filter((r) => r.tier === 'early').length;
   const ecosystemCount = board.filter((r) => r.tier === 'ecosystem').length;
+  const fallbackCount = board.filter((r) => !r.valuation.used_category_fit).length;
+  const fallbackPct = Math.round((fallbackCount / Math.max(1, board.length)) * 100);
+  const v = fitted.validation;
+  const typMiss = Math.pow(10, v.loocv_median_log10_err).toFixed(1);
+  const sibPct = Math.round((v.cohort_board_with_sibling / Math.max(1, v.cohort_board_negatives)) * 100);
+  const refTvlLbl = `$${(fitted.ref_tvl_usd / 1e6).toFixed(2)}M`;
 
-  const { cohort_model: _omitCohortWeights, ...publicModel } = fitted;
+  const copy: DashboardCopy = {
+    methodology_summary:
+      `Fitted on every run from the snapshot's own figures (zero hardcoded names): Joint Huber-IRLS (delta=${knobs.huber_delta}) estimates scale elasticity beta=${fitted.beta.toFixed(4)} +/- ${fitted.beta_se.toFixed(4)} (90% boot CI ${fitted.beta_ci90[0].toFixed(2)}-${fitted.beta_ci90[1].toFixed(2)}) and Empirical-Bayes category multiples (k=${knobs.shrinkage_prior}, market anchor ${fitted.global_mult_at_ref.toFixed(3)}x +/- ${fitted.global_mult_se.toFixed(3)}x at ${refTvlLbl} median TVL, market fallback when <${knobs.min_category_peers} peers). Single-token P10-P90 bands use LOOCV conformal-leverage quantiles (blind 4F empirical coverage ${v.p10_p90_cv_coverage_pct.toFixed(1)}%), shown alongside tighter ${fitted.boot_replicates}-replicate peer-bootstrap 90% curve CIs and rank ranges. Cohort token share uses a cross-fitted (K=${v.crossfit_folds} x ${v.crossfit_partitions}) 75/25 Grouped-L2 LogReg + 3-bag Newton GBDT ensemble with a two-model sibling gate: core model (no sibling labels) achieves 5x4F AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)}, unseen-suite root-grouped ${v.cohort_core_group5x4_auc.toFixed(3)}, and board-only ${v.cohort_core_bd_rep5x4_auc.toFixed(3)}; gated full reaches ${v.cohort_rep5x4_auc.toFixed(3)} (${sibPct}% of board rows share a root slug with another product).`,
+    cohort_summary:
+      `Evaluated across all ${v.cohort_count} non-CEX protocols on three held-out splits: 5x4F stratified AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)} (core, no sibling labels; LogReg ${v.cohort_core_logit_rep5x4_auc.toFixed(3)}, GBDT ${v.cohort_core_gbdt_rep5x4_auc.toFixed(3)}) and ${v.cohort_rep5x4_auc.toFixed(3)} +/- ${v.cohort_rep5x4_auc_std.toFixed(3)} (gated full); unseen-suite root-grouped AUC ${v.cohort_core_group5x4_auc.toFixed(3)} (vs ungated ${v.cohort_ungated_group5x4_auc.toFixed(3)}); board-only AUC ${v.cohort_core_bd_rep5x4_auc.toFixed(3)} core / ${v.cohort_bd_rep5x4_auc.toFixed(3)} full; 4F Brier ${v.cohort_cv4_brier.toFixed(4)} (+${v.cohort_brier_skill_pct}% skill). Historical cohort rate, never a launch forecast.`,
+    limits_short:
+      `Honest limits: LOOCV typical miss ~${typMiss}x (rank rho ${v.loocv_spearman_rho.toFixed(2)}, ${v.loocv_within_3x_pct}% <=3x); ${fallbackCount}/${board.length} (${fallbackPct}%) use market-wide multiple (<${knobs.min_category_peers} category peers); single-token P10-P90 spans ~100x; TVL drives most rank order; "records no token" != has no token.`,
+    limits_items: [
+      `Wide single-token dispersion: across ${v.peer_count} held-out live peers, typical valuation miss is ~${typMiss}x (LOOCV median |log10| ${v.loocv_median_log10_err.toFixed(3)}, ${v.loocv_within_3x_pct}% within 3x, Spearman rho ${v.loocv_spearman_rho.toFixed(2)}). P10-P90 single-token bands span ~100x by construction to hit ~80% empirical coverage (${v.p10_p90_cv_coverage_pct.toFixed(1)}% in 4F CV); bootstrap curve 90% CIs separate regression uncertainty from token dispersion.`,
+      `Market-wide fallback coverage: ${fallbackCount} of ${board.length} ranked rows (${fallbackPct}%), including Risk Curators and Onchain Capital Allocators, sit in categories with fewer than ${knobs.min_category_peers} live MCap peers and use the global Huber anchor (${fitted.global_mult_at_ref.toFixed(3)}x at ${refTvlLbl}).`,
+      `Signal roles & TVL dominance: TVL scale drives most of the implied-value rank order; 7d TVL momentum moves value by at most -3% to +6%; protocol age was tested in valuation CV (neutral) and enters through Cohort Token Share (strongest predictor) and farm hold sizing. Use Expected Value (value x cohort odds) to separate high-TVL B2B curators from high-odds DeFi protocols.`,
+      `Pro-rata farm economics are scenario assumptions (default 5% TGE pool, adjustable in Sandbox), not forecasts. On high-TVL protocols, small retail positions ($200-$520) often yield negative pro-rata EV vs gas ("Skip at size"); sort by Farm ROI (scenario) to surface capital-efficient early protocols. DefiLlama's record of no token is never proof a protocol lacks one.`,
+    ],
+    excluded_note:
+      `Excluded ${excluded.length} no-token records using rule-based hygiene (zero hardcoded protocol names): ` +
+      Object.entries(excludedByReason)
+        .sort((a, b) => b[1] - a[1] || cmpCodeUnit(a[0], b[0]))
+        .map(([k, n]) => `${n} ${k}`)
+        .join(', ') +
+      '.',
+  };
+
+  const { cohort_model: _omitCohortWeights, boot_cores: _omitBootCores, ...publicModel } = fitted;
 
   const payload: DashboardPayload = {
     as_of: snapshot.as_of,
@@ -2905,6 +3385,7 @@ export function buildRadarDataset(
       excluded_no_token_count: excluded.length,
       excluded_by_reason: excludedByReason,
     },
+    copy,
     model: publicModel,
     rows: compactRows,
     live: liveRows,

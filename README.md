@@ -18,11 +18,11 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../token-radar-01-ki
 
 Outputs written to `MAKEFUN_OUTPUT_DIR` (defaults to `/output`):
 
-- `board.json` — Ranked board of 193 pre-token protocols with point valuations, conformal-leverage P10–P90 uncertainty intervals (`value_low_usd`, `value_high_usd`), cohort token share, farm economics, and 7-step farm plans.
+- `board.json` — Ranked board of 193 pre-token protocols with point valuations, conformal-leverage P10–P90 uncertainty intervals (`value_low_usd`, `value_high_usd`), peer-bootstrap 90% curve CIs & rank ranges (`curve_low_usd`, `curve_high_usd`, `rank_low`, `rank_high`), cohort token share, pro-rata scenario farm economics, and 7-step farm plans.
 - `data.js` — Compact dataset loaded by `dashboard/index.html` without network requests.
-- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 62,741 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
-- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 273–294 KiB each).
-- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,216,727 bytes <= 1.5 MiB cap; dossier text 63,007 / 65,536 bytes, untruncated).
+- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 63,351 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
+- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 331–350 KiB each).
+- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,453,691 bytes <= 1.5 MiB cap; dossier text 63,616 / 65,536 bytes, untruncated with 1,920 bytes headroom).
 
 ## Snapshot Classification & Hygiene (758 / 758 Accounted For)
 
@@ -150,11 +150,11 @@ Age-spline knot grid (`[1.5, 2.5, 3.5]` vs `[1, 2, 3]`, `[0.5, 1.5, 2.5, 3.5]`, 
 
 ## Explicit 7-Step Farm Plans & Economics
 
-Every row carries 7 concrete, record-derived steps (175–326 chars each, strictly inside the 20–600 gate bound; zero hardcoded per-protocol values), computed through `chainGasProfile()`, `targetCapitalUsd()`, `targetHoldDays()`, and `buildFarmPlan()`:
+Every row carries 7 concrete, record-derived steps (163–307 chars each, strictly inside the 20–600 gate bound; zero hardcoded per-protocol values), computed identically in `lib/model.ts` and `dashboard/app.js` through `selectFarmChains()`, `chainGasProfile()`, `computeFarmEconomics()`, and `buildFarmPlan()`:
 
-- **Chain-Aware Gas Bands**: Numeric min/max USD gas estimates across Ethereum (`$15-$25` setup, `$8-$18` tx, `$6-$12/wk`), Bitcoin (`$8-$15` setup, `$5-$12` tx, `$4-$8/wk`), ultra-low-fee L1s (`$0.25-$1` setup, `$0.05-$0.25` tx, `$0.15-$0.50/wk`), and EVM L2s/sidechains (`$1-$4` setup, `$0.25-$1.50` tx, `$0.50-$2/wk`), aggregated across the full campaign hold period (`hold_weeks = ceil(hold_days / 7)`).
-- **Capital & Hold Sizing**: Principal scaled by TVL (`$50` to `$400` core + 30% secondary allocation, min `$25`) and hold duration scaled by listing age (`90d` for `<180d`, `60d` for `180–540d` or unknown, `45d` for `>=540d`).
-- **All 7 Steps Carry Explicit Action, Cost, and Timeframe**: (1) Wallet Setup + full campaign gas reserve, (2) Category-tailored Core Position, (3) Multi-chain or category-specific Depth Signal, (4) Weekly Cadence with 7d TVL context and multi-week gas subtotal, (5) Hold Window with locked capital & all-in gas, (6) Biweekly + pre-exit Points Audit, and (7) Official-channel Claim Hygiene & approval revocation.
+- **Fee-Optimal Chain Routing & L1 Batching**: Multi-chain protocols that list Ethereum/Bitcoin first route execution to their first lower-fee deployment; single-chain Ethereum/Bitcoin L1 rows switch automatically to biweekly epoch batching with L1-appropriate capital floors (`$400` ETH / `$250` BTC) to avoid excessive L1 gas drag.
+- **Category-Specific Measurement & Pro-Rata Scenario Economics**: Covers all 33 board categories with chain-native collateral, explicit `Measured:` telemetry lines, category-tailored Steps 6–7 (`Risk & Points Audit`, `Exit & Claim Hygiene`), and transparent pro-rata scenario economics (`5%` default TGE pool assumption, adjustable `1%–15%` in Sandbox) reporting TVL share (ppm), pro-rata gross & probability-weighted EV vs gas, break-even capital, and Farm ROI sort.
+- **Deterministic Peer Bootstrap (`B = 200`, fixed seed)**: Reports coefficient standard errors (`beta = 0.4822 +/- 0.0908`, 90% CI `[0.341, 0.631]`; market anchor `0.288x +/- 0.066x`), per-category multiple SEs, per-row 90% model-mean curve CIs, and P10–P90 rank ranges without altering point valuations or ranks.
 
 ## Repository Layout
 
