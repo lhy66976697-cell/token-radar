@@ -106,6 +106,13 @@ export interface AblationRecord {
   rationale: string;
 }
 
+export interface CalibrationDecile {
+  decile: number;
+  n: number;
+  pred_pct: number;
+  obs_pct: number;
+}
+
 export interface ValidationMetrics {
   peer_count: number;
   cohort_count: number;
@@ -116,15 +123,21 @@ export interface ValidationMetrics {
   loocv_median_log10_err: number;
   loocv_mean_log10_err: number;
   loocv_within_3x_pct: number;
+  loocv_within_3x_count: number;
   loocv_spearman_rho: number;
   baseline_median_log10_err: number;
   baseline_mean_log10_err: number;
   baseline_within_3x_pct: number;
   p10_p90_cv_coverage_pct: number;
+  p10_p90_cv_hits: number;
   cohort_cv4_auc: number;
   cohort_cv4_brier: number;
+  cohort_cv4_ece: number;
   cohort_base_brier: number;
   cohort_brier_skill_pct: number;
+  cohort_core_cv4_brier: number;
+  cohort_core_rep5x4_brier: number;
+  cohort_cal_deciles: CalibrationDecile[];
   cohort_v1_cv4_auc: number;
   cohort_v2_cv4_auc: number;
   cohort_rep5x4_auc: number;
@@ -2190,9 +2203,38 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
 
   const cohFinalZ = blendLogit(gatedB, wBlend);
   const cohFinal = { auc: computeRocAuc(cohFinalZ, cohortLabels), brier: brierOf(cohFinalZ, cohortLabels) };
-  const coreBAuc = computeRocAuc(blendLogit(coreB, wBlend), cohortLabels);
-  const coreBBd = aucOver(blendLogit(coreB, wBlend), cohortLabels, bdIdx);
+  const coreBZ = blendLogit(coreB, wBlend);
+  const coreBAuc = computeRocAuc(coreBZ, cohortLabels);
+  const coreBBrier = brierOf(coreBZ, cohortLabels);
+  const coreBBd = aucOver(coreBZ, cohortLabels, bdIdx);
   const fullBBd = aucOver(cohFinalZ, cohortLabels, bdIdx);
+
+  // Held-out 10-decile calibration & ECE on blind 4-fold OOF probabilities (read-only audit).
+  const calOrder = cohFinalZ
+    .map((z, idx) => ({ p: sigmoid(z), y: cohortLabels[idx]!, idx }))
+    .sort((a, b) => a.p - b.p || a.idx - b.idx);
+  const cohortCalDeciles: CalibrationDecile[] = [];
+  let cohortCv4Ece = 0;
+  for (let d = 0; d < 10; d++) {
+    const lo = Math.floor((d * calOrder.length) / 10);
+    const hi = Math.floor(((d + 1) * calOrder.length) / 10);
+    const binN = hi - lo;
+    let sumP = 0;
+    let sumY = 0;
+    for (let k = lo; k < hi; k++) {
+      sumP += calOrder[k]!.p;
+      sumY += calOrder[k]!.y;
+    }
+    const meanP = binN > 0 ? sumP / binN : 0;
+    const meanY = binN > 0 ? sumY / binN : 0;
+    cohortCv4Ece += (binN / calOrder.length) * Math.abs(meanP - meanY);
+    cohortCalDeciles.push({
+      decile: d + 1,
+      n: binN,
+      pred_pct: roundTo(meanP * 100, 1),
+      obs_pct: roundTo(meanY * 100, 1),
+    });
+  }
   const repFinal = summarizeOof(gatedR, cohortLabels, bdIdx, wBlend);
   const grpFinal = summarizeOof(gatedG, cohortLabels, bdIdx, wBlend);
   const repUngated = summarizeOof(fullR, cohortLabels, bdIdx, wBlend);
@@ -2339,7 +2381,8 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const log3 = Math.log10(3);
   const looMed = median(looErrs);
   const looMean = looErrs.reduce((s, v) => s + v, 0) / looErrs.length;
-  const looW3x = (looErrs.filter((e) => e <= log3).length / looErrs.length) * 100;
+  const looW3xCount = looErrs.filter((e) => e <= log3).length;
+  const looW3x = (looW3xCount / looErrs.length) * 100;
   const baseW3x = (baseErrs.filter((e) => e <= log3).length / baseErrs.length) * 100;
 
   const ablationDecisions: AblationRecord[] = [
@@ -2482,15 +2525,21 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       loocv_median_log10_err: roundTo(looMed, 3),
       loocv_mean_log10_err: roundTo(looMean, 3),
       loocv_within_3x_pct: roundTo(looW3x, 1),
+      loocv_within_3x_count: looW3xCount,
       loocv_spearman_rho: roundTo(spearmanCorrelation(looPreds, looActuals), 3),
       baseline_median_log10_err: roundTo(median(baseErrs), 3),
       baseline_mean_log10_err: roundTo(baseErrs.reduce((s, v) => s + v, 0) / baseErrs.length, 3),
       baseline_within_3x_pct: roundTo(baseW3x, 1),
       p10_p90_cv_coverage_pct: roundTo(p10P90Coverage, 1),
+      p10_p90_cv_hits: covHit,
       cohort_cv4_auc: roundTo(cohFinal.auc, 3),
       cohort_cv4_brier: roundTo(cohFinal.brier, 4),
+      cohort_cv4_ece: roundTo(cohortCv4Ece, 4),
       cohort_base_brier: roundTo(cohortBaseBrier, 4),
       cohort_brier_skill_pct: roundTo((1 - cohFinal.brier / cohortBaseBrier) * 100, 1),
+      cohort_core_cv4_brier: roundTo(coreBBrier, 4),
+      cohort_core_rep5x4_brier: roundTo(repNoSibEns.meanBrier, 4),
+      cohort_cal_deciles: cohortCalDeciles,
       cohort_v1_cv4_auc: roundTo(cohV1.auc, 3),
       cohort_v2_cv4_auc: roundTo(cohV2.auc, 3),
       cohort_rep5x4_auc: roundTo(repFinal.meanAuc, 3),
@@ -2717,16 +2766,16 @@ function isHighFeeChain(chain: string): boolean {
 
 function collateralFor(chain: string): string {
   const lc = chain.toLowerCase();
-  if (lc === 'tron') return 'USDT or TRX';
-  if (lc === 'solana') return 'USDC or SOL';
+  if (lc === 'tron') return 'USDT/TRX';
+  if (lc === 'solana') return 'USDC/SOL';
   if (lc === 'bitcoin') return 'BTC';
-  if (lc === 'sui') return 'USDC or SUI';
-  if (lc === 'aptos') return 'USDC or APT';
-  if (lc === 'ton') return 'USDT or TON';
+  if (lc === 'sui') return 'USDC/SUI';
+  if (lc === 'aptos') return 'USDC/APT';
+  if (lc === 'ton') return 'USDT/TON';
   if (lc === 'bittensor') return 'TAO';
-  if (lc === 'stellar') return 'USDC or XLM';
-  if (lc === 'near') return 'USDC or NEAR';
-  return 'USDC or ETH';
+  if (lc === 'stellar') return 'USDC/XLM';
+  if (lc === 'near') return 'USDC/NEAR';
+  return 'USDC/ETH';
 }
 
 function selectFarmChains(chains: readonly string[], preferred?: string): { primary: string; secondary: string } {
@@ -2744,6 +2793,8 @@ function selectFarmChains(chains: readonly string[], preferred?: string): { prim
 
 type CatFam =
   | 'curator'
+  | 'allocator'
+  | 'cdp'
   | 'lending'
   | 'dex'
   | 'perp'
@@ -2758,8 +2809,10 @@ type CatFam =
 
 function catFamily(category: string | null): CatFam {
   const c = (category ?? '').toLowerCase();
-  if (c.includes('curator') || c.includes('allocator')) return 'curator';
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'lending';
+  if (c.includes('allocator')) return 'allocator';
+  if (c.includes('curator')) return 'curator';
+  if (c.includes('cdp')) return 'cdp';
+  if (c.includes('lend') || c.includes('collateral')) return 'lending';
   if (c.includes('dex') || c.includes('liquidity') || c.includes('otc')) return 'dex';
   if (c.includes('derivative') || c.includes('perpetual')) return 'perp';
   if (c.includes('basis')) return 'basis';
@@ -2789,16 +2842,54 @@ function targetHoldDays(ageDays: number | null): number {
   return 45;
 }
 
-function primaryActionCopy(fam: CatFam, name: string, capital: number, chain: string): string {
+function primaryActionCopy(
+  fam: CatFam,
+  p: SnapshotProtocol,
+  ageDays: number | null,
+  capital: number,
+  chain: string,
+): string {
   const col = collateralFor(chain);
+  const name = p.name;
   const pn = poss(name);
   switch (fam) {
-    case 'curator':
-      return `Deposit $${capital} ${col} into a curated ${name} vault on ${chain}; hold receipt shares. Measured: share-price accrual & vault balance-days.`;
+    case 'curator': {
+      const head =
+        ageDays !== null && ageDays < 180
+          ? `Seed $${capital} ${col} in ${pn} early ${chain} curated market; track Season-1 shares`
+          : p.chains.length >= 12
+            ? `Supply $${capital} ${col} to ${pn} ${chain} vault (${p.chains.length}-chain suite); hold shares`
+            : (p.change_7d ?? 0) >= 0
+              ? `Deposit $${capital} ${col} into ${pn} inflow-leading ${chain} vault; hold receipt`
+              : `Lend $${capital} ${col} via ${pn} blue-chip ${chain} curated pool; retain shares`;
+      return `${head}. Measured: share-price accrual & vault balance-days.`;
+    }
+    case 'allocator': {
+      const head =
+        p.chains.length >= 14
+          ? `Deploy $${capital} ${col} into ${pn} ${chain} ${p.chains.length}-chain allocator; hold shares`
+          : p.tvl_usd >= 1e8
+            ? `Allocate $${capital} ${col} in ${pn} flagship automated ${chain} vault; retain receipt`
+            : `Route $${capital} ${col} into ${pn} auto-strategy ${chain} vault; hold receipt`;
+      return `${head}. Measured: share-price accrual & vault balance-days.`;
+    }
+    case 'cdp':
+      return `Collateralize $${capital} ${col} on ${name} (${chain}, health >2.0) to mint debt position. Measured: collateral balance-days & mint utilization.`;
     case 'lending':
       return `Supply $${capital} ${col} collateral on ${name} (${chain}, health >2.0). Measured: supply/borrow balance-days & pool utilization.`;
-    case 'dex':
-      return `LP $${capital} in ${pn} top ${chain} pool (balanced major pair). Measured: LP time-in-range & routed swap fee volume.`;
+    case 'dex': {
+      const head =
+        p.tvl_usd >= 1e8
+          ? `LP $${capital} in ${pn} flagship ${chain} major pair; log active range`
+          : ageDays !== null && ageDays >= 180
+            ? `LP $${capital} in ${pn} established ${chain} spot pool (major pair)`
+            : p.tvl_usd >= 15e6
+              ? `Provide $${capital} concentrated LP on ${pn} ${chain} major fee tier`
+              : p.tvl_usd >= 8e6
+                ? `Seed $${capital} balanced major-pair LP on ${pn} ${chain} pool`
+                : `Deploy $${capital} early-pool LP on ${pn} ${chain} (major pair)`;
+      return `${head}. Measured: LP time-in-range & routed swap fee volume.`;
+    }
     case 'perp':
       return `Deposit $${capital} USDC margin on ${name} (${chain}) with low-leverage (1-2x) hedged trades. Measured: notional volume & open-interest days.`;
     case 'basis':
@@ -2838,6 +2929,7 @@ function secondaryActionCopy(
     };
   }
   switch (fam) {
+    case 'cdp':
     case 'lending':
       return { action: `Borrow $${subCap} against ${name} collateral on ${primary}; repay half after 7d for two-sided credit usage.`, useSecondaryChain: false };
     case 'dex':
@@ -2845,6 +2937,7 @@ function secondaryActionCopy(
     case 'perp':
       return { action: `Allocate $${subCap} to ${pn} backstop vault on ${primary} or fill 3 post-only limit orders for maker depth.`, useSecondaryChain: false };
     case 'curator':
+    case 'allocator':
     case 'yield':
     case 'basis':
       return { action: `Split $${subCap} into a second ${name} vault or boosted pool on ${primary} for multi-strategy depth.`, useSecondaryChain: false };
@@ -2870,7 +2963,7 @@ function cadenceCopy(
   const verb =
     fam === 'dex'
       ? 'rebalance LP or log 1 swap'
-      : fam === 'lending'
+      : fam === 'lending' || fam === 'cdp'
         ? 'check health & top up/repay'
         : fam === 'perp'
           ? 'roll margin or place 1 limit trade'
@@ -2900,9 +2993,9 @@ function auditCopy(fam: CatFam, name: string, primary: string, ageDays: number |
         ? 'early protocol: verify unbroken Season 1 rules'
         : 'established: confirm current epoch thresholds';
   const check =
-    fam === 'curator' || fam === 'yield'
+    fam === 'curator' || fam === 'allocator' || fam === 'yield'
       ? 'audit vault share-price NAV & curator fee drag'
-      : fam === 'lending'
+      : fam === 'lending' || fam === 'cdp'
         ? 'audit borrow APR, >2.0 health & bad-debt notices'
         : fam === 'dex'
           ? 'compare fee APR vs IL & active tick range'
@@ -2924,7 +3017,7 @@ function auditCopy(fam: CatFam, name: string, primary: string, ageDays: number |
 
 function exitCopy(fam: CatFam, name: string, primary: string, highFee: boolean): string {
   const unwind =
-    fam === 'lending'
+    fam === 'lending' || fam === 'cdp'
       ? 'repay debt before withdrawing collateral'
       : fam === 'dex'
         ? 'pull LP & claim swap fees'
@@ -2976,12 +3069,7 @@ export function computeFarmEconomics(
   const evPerDollar = yieldPerDollar * cohortTokenRate;
   const breakevenCap = evPerDollar > 1e-12 ? Math.min(100_000_000, Math.ceil(gasMid / evPerDollar)) : 100_000_000;
   const roiEv = gasMid > 0 ? roundTo(proRataEv / gasMid, 2) : 0;
-  const verdict =
-    proRataEv >= gasMid
-      ? '+EV at size'
-      : breakevenCap <= 10_000
-        ? `Scale >=${fmtShortUsd(breakevenCap)}`
-        : 'Skip at size';
+  const verdict = proRataEv >= gasMid ? '+EV at size' : `BE ${fmtShortUsd(breakevenCap)}`;
   return {
     ppm,
     est_gas_mid_usd: gasMid,
@@ -3065,7 +3153,7 @@ export function buildFarmPlan(
     },
     {
       phase: 'Core Position',
-      action: primaryActionCopy(fam, p.name, capital, primaryChain),
+      action: primaryActionCopy(fam, p, ageDays, capital, primaryChain),
       cost: `$${capital} principal + ${gas.tx} entry tx`,
       time: '15 min day 0',
     },
@@ -3083,7 +3171,7 @@ export function buildFarmPlan(
     },
     {
       phase: 'Hold & Economics',
-      action: `Hold $${totalCapital} (${ppmStr} ppm of TVL) for ${holdDays}d (${ageReason}). Under a ${scenarioPoolPct}% TGE pool scenario (not a forecast), pro-rata is ~${fmtShortUsd(econ.pro_rata_gross_usd)} gross / ~${fmtShortUsd(econ.pro_rata_ev_usd)} EV vs ${totalGasBand} gas (break-even ~${fmtShortUsd(econ.breakeven_cap_usd)}; ${econ.verdict}).`,
+      action: `Hold $${totalCapital} (${ppmStr} ppm of TVL) for ${holdDays}d (${ageReason}). Under a ${scenarioPoolPct}% TGE pool scenario (not a forecast), pro-rata is ~${fmtShortUsd(econ.pro_rata_gross_usd)} gross / ~${fmtShortUsd(econ.pro_rata_ev_usd)} EV vs ${totalGasBand} gas (break-even ~${fmtShortUsd(econ.breakeven_cap_usd)}; ${econ.pro_rata_ev_usd >= econ.est_gas_mid_usd ? '+EV at size' : econ.breakeven_cap_usd <= 10_000 ? 'scale-up needed' : 'high-TVL dilution'}).`,
       cost: `$${totalCapital} locked (${totalGasBand} gas, ${econ.gas_drag_pct}% drag)`,
       time: `${holdDays}d min (${holdWeeks} wks)`,
     },
@@ -3349,14 +3437,14 @@ export function buildRadarDataset(
     methodology_summary:
       `Fitted on every run from the snapshot's own figures (zero hardcoded names): Joint Huber-IRLS (delta=${knobs.huber_delta}) estimates scale elasticity beta=${fitted.beta.toFixed(4)} +/- ${fitted.beta_se.toFixed(4)} (90% boot CI ${fitted.beta_ci90[0].toFixed(2)}-${fitted.beta_ci90[1].toFixed(2)}) and Empirical-Bayes category multiples (k=${knobs.shrinkage_prior}, market anchor ${fitted.global_mult_at_ref.toFixed(3)}x +/- ${fitted.global_mult_se.toFixed(3)}x at ${refTvlLbl} median TVL, market fallback when <${knobs.min_category_peers} peers). Single-token P10-P90 bands use LOOCV conformal-leverage quantiles (blind 4F empirical coverage ${v.p10_p90_cv_coverage_pct.toFixed(1)}%), shown alongside tighter ${fitted.boot_replicates}-replicate peer-bootstrap 90% curve CIs and rank ranges. Cohort token share uses a cross-fitted (K=${v.crossfit_folds} x ${v.crossfit_partitions}) 75/25 Grouped-L2 LogReg + 3-bag Newton GBDT ensemble with a two-model sibling gate: core model (no sibling labels) achieves 5x4F AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)}, unseen-suite root-grouped ${v.cohort_core_group5x4_auc.toFixed(3)}, and board-only ${v.cohort_core_bd_rep5x4_auc.toFixed(3)}; gated full reaches ${v.cohort_rep5x4_auc.toFixed(3)} (${sibPct}% of board rows share a root slug with another product).`,
     cohort_summary:
-      `Evaluated across all ${v.cohort_count} non-CEX protocols on three held-out splits: 5x4F stratified AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)} (core, no sibling labels; LogReg ${v.cohort_core_logit_rep5x4_auc.toFixed(3)}, GBDT ${v.cohort_core_gbdt_rep5x4_auc.toFixed(3)}) and ${v.cohort_rep5x4_auc.toFixed(3)} +/- ${v.cohort_rep5x4_auc_std.toFixed(3)} (gated full); unseen-suite root-grouped AUC ${v.cohort_core_group5x4_auc.toFixed(3)} (vs ungated ${v.cohort_ungated_group5x4_auc.toFixed(3)}); board-only AUC ${v.cohort_core_bd_rep5x4_auc.toFixed(3)} core / ${v.cohort_bd_rep5x4_auc.toFixed(3)} full; 4F Brier ${v.cohort_cv4_brier.toFixed(4)} (+${v.cohort_brier_skill_pct}% skill). Historical cohort rate, never a launch forecast.`,
+      `Evaluated across all ${v.cohort_count} non-CEX protocols on three held-out splits: 4F Brier ${v.cohort_cv4_brier.toFixed(4)} (+${v.cohort_brier_skill_pct}% skill vs ${v.cohort_base_brier.toFixed(4)} base, 10-decile ECE ${v.cohort_cv4_ece.toFixed(4)}) and 5x4F Brier ${v.cohort_rep5x4_brier.toFixed(4)} (+${v.cohort_rep5x4_brier_skill_pct}% skill); 5x4F stratified AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)} (core, no sibling labels; LogReg ${v.cohort_core_logit_rep5x4_auc.toFixed(3)}, GBDT ${v.cohort_core_gbdt_rep5x4_auc.toFixed(3)}) and ${v.cohort_rep5x4_auc.toFixed(3)} +/- ${v.cohort_rep5x4_auc_std.toFixed(3)} (gated full); unseen-suite root-grouped AUC ${v.cohort_core_group5x4_auc.toFixed(3)} (vs ungated ${v.cohort_ungated_group5x4_auc.toFixed(3)}); board-only AUC ${v.cohort_core_bd_rep5x4_auc.toFixed(3)} core / ${v.cohort_bd_rep5x4_auc.toFixed(3)} full. Historical cohort rate, never a launch forecast.`,
     limits_short:
-      `Honest limits: LOOCV typical miss ~${typMiss}x (rank rho ${v.loocv_spearman_rho.toFixed(2)}, ${v.loocv_within_3x_pct}% <=3x); ${fallbackCount}/${board.length} (${fallbackPct}%) use market-wide multiple (<${knobs.min_category_peers} category peers); single-token P10-P90 spans ~100x; TVL drives most rank order; "records no token" != has no token.`,
+      `Honest limits: cross-sectional snapshot (no historical walk-forward); LOOCV miss ~${typMiss}x (${v.loocv_within_3x_count}/${v.peer_count} <=3x, rho ${v.loocv_spearman_rho.toFixed(2)}); ${fallbackCount}/${board.length} (${fallbackPct}%) use market-wide multiple (<${knobs.min_category_peers} peers); P10-P90 ~100x; "records no token" != has no token.`,
     limits_items: [
-      `Wide single-token dispersion: across ${v.peer_count} held-out live peers, typical valuation miss is ~${typMiss}x (LOOCV median |log10| ${v.loocv_median_log10_err.toFixed(3)}, ${v.loocv_within_3x_pct}% within 3x, Spearman rho ${v.loocv_spearman_rho.toFixed(2)}). P10-P90 single-token bands span ~100x by construction to hit ~80% empirical coverage (${v.p10_p90_cv_coverage_pct.toFixed(1)}% in 4F CV); bootstrap curve 90% CIs separate regression uncertainty from token dispersion.`,
+      `Cross-sectional snapshot & wide single-token dispersion: this sealed snapshot observes TVL and MCap on one date (no historical launch-time prices), so validation uses full-peer LOOCV, blind 4F CV, and unseen-suite root-grouped CV rather than historical walk-forward. Across ${v.peer_count} held-out live peers, typical miss is ~${typMiss}x (LOOCV median |log10| ${v.loocv_median_log10_err.toFixed(3)}, ${v.loocv_within_3x_count}/${v.peer_count} = ${v.loocv_within_3x_pct}% within 3x, Spearman rho ${v.loocv_spearman_rho.toFixed(2)}). P10-P90 bands span ~100x to hit ~80% empirical coverage (${v.p10_p90_cv_hits}/${v.peer_count} = ${v.p10_p90_cv_coverage_pct.toFixed(1)}% in 4F CV); bootstrap curve 90% CIs separate regression uncertainty from token dispersion.`,
       `Market-wide fallback coverage: ${fallbackCount} of ${board.length} ranked rows (${fallbackPct}%), including Risk Curators and Onchain Capital Allocators, sit in categories with fewer than ${knobs.min_category_peers} live MCap peers and use the global Huber anchor (${fitted.global_mult_at_ref.toFixed(3)}x at ${refTvlLbl}).`,
-      `Signal roles & TVL dominance: TVL scale drives most of the implied-value rank order; 7d TVL momentum moves value by at most -3% to +6%; protocol age was tested in valuation CV (neutral) and enters through Cohort Token Share (strongest predictor) and farm hold sizing. Use Expected Value (value x cohort odds) to separate high-TVL B2B curators from high-odds DeFi protocols.`,
-      `Pro-rata farm economics are scenario assumptions (default 5% TGE pool, adjustable in Sandbox), not forecasts. On high-TVL protocols, small retail positions ($200-$520) often yield negative pro-rata EV vs gas ("Skip at size"); sort by Farm ROI (scenario) to surface capital-efficient early protocols. DefiLlama's record of no token is never proof a protocol lacks one.`,
+      `Signal roles & TVL dominance: TVL scale drives most of the implied-value rank order; 7d TVL momentum moves value by at most -3% to +6%; protocol age was tested in valuation CV (neutral) and enters through Cohort Token Share (strongest predictor, 4F Brier ${v.cohort_cv4_brier.toFixed(4)} / ECE ${v.cohort_cv4_ece.toFixed(4)}) and farm hold sizing. Use Expected Value (value x cohort odds) to separate high-TVL B2B curators from high-odds DeFi protocols.`,
+      `Pro-rata farm economics are scenario assumptions (default 5% TGE pool, adjustable in Sandbox), not forecasts. On high-TVL protocols, small retail positions face high pro-rata break-even thresholds (shown per row as BE $X); sort by Farm ROI (scenario) to surface capital-efficient early protocols. DefiLlama's record of no token is never proof a protocol lacks one.`,
     ],
     excluded_note:
       `Excluded ${excluded.length} no-token records using rule-based hygiene (zero hardcoded protocol names): ` +
