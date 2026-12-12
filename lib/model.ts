@@ -358,6 +358,10 @@ const VERSION_SUFFIX_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const VERSION_ANY_RE = /(\bv\d+(\.\d+)?\b|-v\d+(-|$))/i;
 const WRAPPED_STAKED_RE = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+// Domain entity & synthetic-asset receipt lexicon (R2-2B; label-free structural naming flags)
+const SERVICE_ENTITY_RE = /\b(capital|labs?|curators?|curation|validators?|funds?|management|advisors?|research)\b/i;
+const WHITE_LABEL_BY_RE = /\bby\s+[a-z0-9]/i;
+const ASSET_RECEIPT_RE = /\b[a-z]{1,5}(USD|BTC|ETH|SOL|BILL|USDT|USDC)\b/;
 
 function cmpCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -891,6 +895,8 @@ interface CohortEvalConfig {
   rootAll: boolean;
   /** Label-free suite lineage maturity & scale features (R2-1A). */
   useLineage?: boolean;
+  /** Label-free domain entity & receipt-ticker lexicon flags (R2-2B). */
+  useLexicon?: boolean;
 }
 
 const REPEATED_CV_SEEDS = [101, 202, 303, 404, 505] as const;
@@ -1175,6 +1181,13 @@ function extractCohortLinFeatures(
     add(suiteN >= 2 && known === 1 && si!.hasNullAge ? 1 : 0, cL);
     add(suiteN >= 2 ? Math.log(si!.sumTvl) - Math.log(Math.max(1, p.tvl_usd)) : 0, cL);
   }
+  if (cfg.useLexicon) {
+    const nOth = r.length >= 4 ? Math.max(0, (stats.rootN.get(r) ?? 1) - 1) : 0;
+    add(SERVICE_ENTITY_RE.test(p.name) ? 1 : 0, cL);
+    add(WHITE_LABEL_BY_RE.test(p.name) ? 1 : 0, cL);
+    add(ASSET_RECEIPT_RE.test(p.name) ? 1 : 0, cL);
+    add(nOth === 0 && !p.slug.includes('-') && !/\s/.test(p.name.trim()) ? 1 : 0, cL);
+  }
 
   for (const tc of stats.topCats) add(cat === tc ? 1 : 0, oL);
   for (const ch of stats.topChains) add(p.chains.includes(ch) ? 1 : 0, oL);
@@ -1190,6 +1203,7 @@ function extractCohortTreeFeatures(
   useSibTok: boolean,
   rootAll: boolean,
   useLineage = false,
+  useLexicon = false,
 ): number[] {
   const age = ageInDays(asOf, p.listed_at);
   const known = age !== null ? 1 : 0;
@@ -1251,6 +1265,15 @@ function extractCohortTreeFeatures(
       suiteN >= 2 ? Math.max(0, effSuiteAgeY - ownEffAge) : 0,
       suiteN >= 2 && known === 1 && si!.hasNullAge ? 1 : 0,
       suiteN >= 2 ? Math.log(si!.sumTvl) - lnTvl : 0,
+    );
+  }
+  if (useLexicon) {
+    const nOth = r.length >= 4 ? Math.max(0, (stats.rootN.get(r) ?? 1) - 1) : 0;
+    f.push(
+      SERVICE_ENTITY_RE.test(p.name) ? 1 : 0,
+      WHITE_LABEL_BY_RE.test(p.name) ? 1 : 0,
+      ASSET_RECEIPT_RE.test(p.name) ? 1 : 0,
+      nOth === 0 && !p.slug.includes('-') && !/\s/.test(p.name.trim()) ? 1 : 0,
     );
   }
   if (useSibTok) {
@@ -1546,6 +1569,7 @@ function fitGbdtBagWithInnerOof(
       cfg.useSibTok,
       cfg.rootAll,
       Boolean(cfg.useLineage),
+      Boolean(cfg.useLexicon),
     ),
   );
   return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdt(Xtr, trY, seed));
@@ -1623,6 +1647,7 @@ function scoreCohortMembers(
       cfg.useSibTok,
       cfg.rootAll,
       Boolean(cfg.useLineage),
+      Boolean(cfg.useLexicon),
     );
     zG = 0;
     for (const g of m.gbdt) zG += predictNewtonGbdt(g, xT);
@@ -1850,6 +1875,7 @@ function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: Fitted
     logregWeight: model.logreg_weight,
     rootAll: true,
     useLineage: true,
+    useLexicon: true,
   };
   const r = p.slug.split('-')[0] ?? '';
   const hasSib = r.length >= 4 && (model.stats.rootStats.get(r)?.n ?? 0) >= 1;
@@ -2000,13 +2026,14 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     logregWeight: 1.0,
     rootAll: false,
   };
-  // Core track: no label-derived sibling features (suite size & lineage are label-free, counted over the whole snapshot).
+  // Core track: no label-derived sibling features (suite size, lineage 1A & lexicon 2B are label-free).
   const cfgNoSibEns: CohortEvalConfig = {
     ...cfgGrpL2,
     useGbdt: true,
     logregWeight: knobs.cohort_logreg_weight,
     rootAll: true,
     useLineage: true,
+    useLexicon: true,
   };
   const cfgSibLin: CohortEvalConfig = {
     ...cfgGrpL2,
@@ -2018,6 +2045,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     logregWeight: knobs.cohort_logreg_weight,
     rootAll: true,
     useLineage: true,
+    useLexicon: true,
   };
 
   const asOf = snapshot.as_of;
@@ -2062,7 +2090,8 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const grpUngated = summarizeOof(fullG, cohortLabels, bdIdx, wBlend);
   const repNoSibEns = summarizeOof(coreR, cohortLabels, bdIdx, wBlend);
   const grpNoSibEns = summarizeOof(coreG, cohortLabels, bdIdx, wBlend);
-  const cfgNoSibOld: CohortEvalConfig = { ...cfgNoSibEns, rootAll: false };
+  const cfgNoSibOld: CohortEvalConfig = { ...cfgNoSibEns, rootAll: false, useLineage: false, useLexicon: false };
+  const cfgNoSibV4: CohortEvalConfig = { ...cfgNoSibEns, rootAll: true, useLineage: false, useLexicon: false };
   const coreOldR = summarizeOof(
     repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibOld)),
     cohortLabels,
@@ -2071,6 +2100,18 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   );
   const coreOldG = summarizeOof(
     grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibOld)),
+    cohortLabels,
+    bdIdx,
+    wBlend,
+  );
+  const coreV4R = summarizeOof(
+    repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibV4)),
+    cohortLabels,
+    bdIdx,
+    wBlend,
+  );
+  const coreV4G = summarizeOof(
+    grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibV4)),
     cohortLabels,
     bdIdx,
     wBlend,
@@ -2246,9 +2287,17 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       target: 'cohort',
       feature: 'Whole-snapshot suite size, label-free (core track)',
       decision: 'UPGRADE',
-      cv4_metric: `core 5x4F ${repNoSibEns.meanAuc.toFixed(3)} (was ${coreOldR.meanAuc.toFixed(3)})`,
-      loocv_or_brier: `core root-grouped ${grpNoSibEns.meanAuc.toFixed(3)} (was ${coreOldG.meanAuc.toFixed(3)})`,
+      cv4_metric: `core 5x4F ${coreV4R.meanAuc.toFixed(3)} (was ${coreOldR.meanAuc.toFixed(3)})`,
+      loocv_or_brier: `core root-grouped ${coreV4G.meanAuc.toFixed(3)} (was ${coreOldG.meanAuc.toFixed(3)})`,
       rationale: 'Train-fold counts shrank suite size for held-out rows and zeroed it when a whole suite is held out; counting every snapshot row uses no labels and removes that mismatch.',
+    },
+    {
+      target: 'cohort',
+      feature: 'Suite lineage maturity/scale (1A) + entity/receipt lexicon (2B) bundle (core track)',
+      decision: 'UPGRADE',
+      cv4_metric: `core 5x4F ${coreV4R.meanAuc.toFixed(3)} -> ${repNoSibEns.meanAuc.toFixed(3)} (Bd ${repNoSibEns.meanBd.toFixed(3)})`,
+      loocv_or_brier: `core grp ${coreV4G.meanAuc.toFixed(3)} -> ${grpNoSibEns.meanAuc.toFixed(3)} (Bd_G ${grpNoSibEns.meanBd.toFixed(3)})`,
+      rationale: '7 label-free features (parent suite max-age/OG/TVL + service/white-label/receipt/standalone flags) pass the >=+0.0050 bundle gate 10/10 on paired D across R, G, Bd_R & Bd_G.',
     },
     {
       target: 'cohort',
@@ -2268,11 +2317,11 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     },
     {
       target: 'cohort',
-      feature: 'More GBDT bags, randomized-tree member, density flags, suite structure, family backoff',
+      feature: 'Round 2 dropped: wrapper slopes (1B), Zipf chains (2A), chain-beta (2C), offset GBDT (R2-3), pairwise ranker (R2-4), orth sibling (R2-5), val suite-TVL/mp1 (R2-6)',
       decision: 'DROP',
-      cv4_metric: 'no variant met its pre-set gate',
-      loocv_or_brier: 'core 5x4F gain below +0.005 (README)',
-      rationale: 'Tested on paired seeds; the tree member is already stable and the remaining structure features are redundant with category, chain and age terms.',
+      cv4_metric: 'failed pre-set gates on paired D / LOOCV',
+      loocv_or_brier: 'no accepted lift over 1A+2B + gated full',
+      rationale: 'Each candidate was benchmarked on paired 10-seed D (or peer LOOCV/4F for R2-6) and rejected when missing its gate; only 1A+2B cleared the bundle gate cleanly.',
     },
     {
       target: 'cohort',
