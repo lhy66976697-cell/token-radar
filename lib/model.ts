@@ -6,7 +6,7 @@
 //      category intercepts (prior weight k = 8, fallback below 3 peers) simultaneously across
 //      all non-CEX token-bearing peers with mcap_usd > 0 and tvl_usd > 0.
 //   2. Every multiplicative adjustment (7d growth, age maturity, chain breadth) is validated
-//      via blind 4-fold stratified CV and 119-fold LOOCV; maturity and breadth are dropped
+//      via blind 4-fold stratified CV and peer-level LOOCV; maturity and breadth are dropped
 //      from conditional valuation (set to neutral 1.00x) on held-out evidence, while mild
 //      clamped 7d momentum (w = 0.10 on [-30%, +60%]) is retained.
 //   3. Per-protocol P10-P90 uncertainty intervals (value_low_usd, value_high_usd) are derived
@@ -843,9 +843,29 @@ interface CountPos {
   pos: number;
 }
 
+interface SuiteMeta {
+  n: number;
+  hasNullAge: boolean;
+  maxKnownAgeY: number;
+  sumTvl: number;
+}
+
+interface CohortGlobalMeta {
+  /** Label-free root-slug counts over the whole snapshot (transductive; no labels used). */
+  rootN: ReadonlyMap<string, number>;
+  /** Label-free parent-suite maturity & TVL totals per 4+ char root slug (R2-1A). */
+  suite: ReadonlyMap<string, SuiteMeta>;
+  /** Dynamic 85th-percentile known protocol age (years) for OG lineage reference. */
+  ogAgeY: number;
+}
+
 interface CohortStats {
   /** Label-free root-slug counts over the whole snapshot (transductive; no labels used). */
   rootN: ReadonlyMap<string, number>;
+  /** Label-free suite lineage metadata over the whole snapshot (R2-1A). */
+  suite: ReadonlyMap<string, SuiteMeta>;
+  /** Dynamic 85th-percentile known age in years over the snapshot cohort. */
+  ogAgeY: number;
   globalRate: number;
   meanLnTvl: number;
   catStats: Map<string, CountPos>;
@@ -869,6 +889,8 @@ interface CohortEvalConfig {
   logregWeight: number;
   /** Count suite siblings from every snapshot row (label-free) instead of the training fold only. */
   rootAll: boolean;
+  /** Label-free suite lineage maturity & scale features (R2-1A). */
+  useLineage?: boolean;
 }
 
 const REPEATED_CV_SEEDS = [101, 202, 303, 404, 505] as const;
@@ -878,14 +900,28 @@ const CROSSFIT_SEEDS = [31, 32, 33, 34, 35, 36, 37, 38, 39, 40] as const;
 /** Global sibling-exposure gate weight w* selected once on mixed-exposure CV by OOF logloss (w=1 when >=1 train sibling, w=0 otherwise). */
 const COHORT_GATE_SIB_WEIGHT = 1.0;
 
-/** Label-free count of rows per root slug (root = first slug token when at least 4 characters). */
-function rootCountsOf(items: readonly SnapshotProtocol[]): Map<string, number> {
-  const m = new Map<string, number>();
+/** Label-free whole-snapshot suite counts, maturity/scale lineage, and 85th-pct OG age (zero labels used). */
+function cohortGlobalMetaOf(items: readonly SnapshotProtocol[], asOf: string): CohortGlobalMeta {
+  const rootN = new Map<string, number>();
+  const suite = new Map<string, SuiteMeta>();
+  const knownAgesY: number[] = [];
   for (const p of items) {
     const r = p.slug.split('-')[0] ?? '';
-    if (r.length >= 4) m.set(r, (m.get(r) ?? 0) + 1);
+    const ag = ageInDays(asOf, p.listed_at);
+    const cc = p.category ?? 'Uncategorized';
+    if (ag !== null) knownAgesY.push(ag / 365.25);
+    if (r.length >= 4) {
+      rootN.set(r, (rootN.get(r) ?? 0) + 1);
+      const si = suite.get(r) ?? { n: 0, hasNullAge: false, maxKnownAgeY: 0, sumTvl: 0 };
+      si.n += 1;
+      si.sumTvl += Math.max(1, p.tvl_usd);
+      if (ag !== null) si.maxKnownAgeY = Math.max(si.maxKnownAgeY, ag / 365.25);
+      else if (!INFRA_WRAPPER_CATS.has(cc) && cc !== 'Chain') si.hasNullAge = true;
+      suite.set(r, si);
+    }
   }
-  return m;
+  const ogAgeY = knownAgesY.length > 0 ? quantile(knownAgesY, 0.85) : 3.5;
+  return { rootN, suite, ogAgeY };
 }
 
 /** Deterministic FNV-1a seed mixer for repeated stratified & root-grouped CV. */
@@ -959,7 +995,7 @@ function computeCohortStats(
   ys: readonly number[],
   asOf: string,
   minChainCount: number,
-  rootN: ReadonlyMap<string, number>,
+  meta: CohortGlobalMeta,
 ): CohortStats {
   const n = items.length;
   const globalRate = ys.reduce((s, v) => s + v, 0) / Math.max(1, n);
@@ -1035,7 +1071,9 @@ function computeCohortStats(
     .sort(cmpCodeUnit);
 
   return {
-    rootN,
+    rootN: meta.rootN,
+    suite: meta.suite,
+    ogAgeY: meta.ogAgeY,
     globalRate,
     meanLnTvl: sumLnTvl / Math.max(1, n),
     catStats,
@@ -1127,6 +1165,17 @@ function extractCohortLinFeatures(
     add(Math.log(1 + rs.n), cL);
   }
 
+  if (cfg.useLineage) {
+    const si = r.length >= 4 ? stats.suite.get(r) : undefined;
+    const suiteN = si ? si.n : 1;
+    const ogAgeY = stats.ogAgeY;
+    const ownEffAge = known ? ageY : ogAgeY;
+    const effSuiteAgeY = si ? Math.max(ownEffAge, si.maxKnownAgeY, si.hasNullAge ? ogAgeY : 0) : ownEffAge;
+    add(suiteN >= 2 ? Math.max(0, effSuiteAgeY - ownEffAge) : 0, cL);
+    add(suiteN >= 2 && known === 1 && si!.hasNullAge ? 1 : 0, cL);
+    add(suiteN >= 2 ? Math.log(si!.sumTvl) - Math.log(Math.max(1, p.tvl_usd)) : 0, cL);
+  }
+
   for (const tc of stats.topCats) add(cat === tc ? 1 : 0, oL);
   for (const ch of stats.topChains) add(p.chains.includes(ch) ? 1 : 0, oL);
   return { f, pen };
@@ -1140,6 +1189,7 @@ function extractCohortTreeFeatures(
   ySelf: number,
   useSibTok: boolean,
   rootAll: boolean,
+  useLineage = false,
 ): number[] {
   const age = ageInDays(asOf, p.listed_at);
   const known = age !== null ? 1 : 0;
@@ -1191,6 +1241,18 @@ function extractCohortTreeFeatures(
     maxCh,
     minCh,
   ];
+  if (useLineage) {
+    const si = r.length >= 4 ? stats.suite.get(r) : undefined;
+    const suiteN = si ? si.n : 1;
+    const ogAgeY = stats.ogAgeY;
+    const ownEffAge = known ? age! / 365.25 : ogAgeY;
+    const effSuiteAgeY = si ? Math.max(ownEffAge, si.maxKnownAgeY, si.hasNullAge ? ogAgeY : 0) : ownEffAge;
+    f.push(
+      suiteN >= 2 ? Math.max(0, effSuiteAgeY - ownEffAge) : 0,
+      suiteN >= 2 && known === 1 && si!.hasNullAge ? 1 : 0,
+      suiteN >= 2 ? Math.log(si!.sumTvl) - lnTvl : 0,
+    );
+  }
   if (useSibTok) {
     f.push(otherPos > 0 ? 1 : 0, Math.log(1 + otherPos) - Math.log(1 + otherNeg));
   }
@@ -1444,7 +1506,7 @@ function buildInnerOofCache(
   trY: readonly number[],
   asOf: string,
   minChainCount: number,
-  rootN: ReadonlyMap<string, number>,
+  meta: CohortGlobalMeta,
   innerSeed: number,
 ): InnerOofCache {
   const innerFolds = makeSeededStratifiedFolds(trItems, innerSeed, 5);
@@ -1458,7 +1520,7 @@ function buildInnerOofCache(
         subY.push(trY[i]!);
       }
     }
-    innerStats.push(computeCohortStats(subItems, subY, asOf, minChainCount, rootN));
+    innerStats.push(computeCohortStats(subItems, subY, asOf, minChainCount, meta));
   }
   return { innerFolds, innerStats };
 }
@@ -1468,14 +1530,23 @@ function fitGbdtBagWithInnerOof(
   trY: readonly number[],
   asOf: string,
   cfg: CohortEvalConfig,
-  rootN: ReadonlyMap<string, number>,
+  meta: CohortGlobalMeta,
   innerSeed: number,
   sharedInner?: InnerOofCache,
 ): GbdtModel[] {
   const { innerFolds, innerStats } =
-    sharedInner ?? buildInnerOofCache(trItems, trY, asOf, cfg.minChainCount, rootN, innerSeed);
+    sharedInner ?? buildInnerOofCache(trItems, trY, asOf, cfg.minChainCount, meta, innerSeed);
   const Xtr = trItems.map((p, idx) =>
-    extractCohortTreeFeatures(p, asOf, innerStats[innerFolds[idx]!]!, false, 0, cfg.useSibTok, cfg.rootAll),
+    extractCohortTreeFeatures(
+      p,
+      asOf,
+      innerStats[innerFolds[idx]!]!,
+      false,
+      0,
+      cfg.useSibTok,
+      cfg.rootAll,
+      Boolean(cfg.useLineage),
+    ),
   );
   return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdt(Xtr, trY, seed));
 }
@@ -1486,19 +1557,19 @@ function fitCohortMembers(
   trY: readonly number[],
   asOf: string,
   cfg: CohortEvalConfig,
-  rootN: ReadonlyMap<string, number>,
+  meta: CohortGlobalMeta,
   innerSeed: number,
   sharedStats?: CohortStats,
   sharedInner?: InnerOofCache,
 ): { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null } {
-  const stats = sharedStats ?? computeCohortStats(trItems, trY, asOf, cfg.minChainCount, rootN);
+  const stats = sharedStats ?? computeCohortStats(trItems, trY, asOf, cfg.minChainCount, meta);
   const trLin = trItems.map((p, idx) => extractCohortLinFeatures(p, asOf, stats, true, trY[idx]!, cfg));
   const weights = fitL2LogReg(
     trLin.map((r) => r.f),
     trY,
     trLin[0]!.pen,
   );
-  const gbdt = cfg.useGbdt ? fitGbdtBagWithInnerOof(trItems, trY, asOf, cfg, rootN, innerSeed, sharedInner) : null;
+  const gbdt = cfg.useGbdt ? fitGbdtBagWithInnerOof(trItems, trY, asOf, cfg, meta, innerSeed, sharedInner) : null;
   return { stats, weights, gbdt };
 }
 
@@ -1543,7 +1614,16 @@ function scoreCohortMembers(
   for (let j = 0; j < m.weights.length; j++) zL += m.weights[j]! * xL[j]!;
   let zG = zL;
   if (m.gbdt !== null) {
-    const xT = extractCohortTreeFeatures(p, asOf, m.stats, isMember, ySelf, cfg.useSibTok, cfg.rootAll);
+    const xT = extractCohortTreeFeatures(
+      p,
+      asOf,
+      m.stats,
+      isMember,
+      ySelf,
+      cfg.useSibTok,
+      cfg.rootAll,
+      Boolean(cfg.useLineage),
+    );
     zG = 0;
     for (const g of m.gbdt) zG += predictNewtonGbdt(g, xT);
     zG /= m.gbdt.length;
@@ -1569,7 +1649,7 @@ function evalCohortOof(
 ): CohortOof {
   const n = cohortSet.length;
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
-  const rootN = rootCountsOf(cohortSet);
+  const meta = cohortGlobalMetaOf(cohortSet, asOf);
   const zL = new Array<number>(n).fill(0);
   const zG = new Array<number>(n).fill(0);
   for (let f = 0; f < 4; f++) {
@@ -1586,7 +1666,7 @@ function evalCohortOof(
       trIdx.map((i) => labels[i]!),
       asOf,
       cfg,
-      rootN,
+      meta,
       777 + f,
     );
     for (const i of teIdx) {
@@ -1675,7 +1755,7 @@ function crossFitCohortLogits(
 ): Map<string, number> {
   const n = cohortSet.length;
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
-  const rootN = rootCountsOf(cohortSet);
+  const meta = cohortGlobalMetaOf(cohortSet, asOf);
   const acc = new Float64Array(n);
   for (const seed of CROSSFIT_SEEDS) {
     const folds = makeSeededStratifiedFolds(cohortSet, seed, CROSSFIT_FOLDS);
@@ -1686,10 +1766,10 @@ function crossFitCohortLogits(
       const trItems = trIdx.map((i) => cohortSet[i]!);
       const trY = trIdx.map((i) => labels[i]!);
       const innerSeed = 5000 + seed * 16 + f;
-      const sharedStats = computeCohortStats(trItems, trY, asOf, cfgFull.minChainCount, rootN);
-      const sharedInner = buildInnerOofCache(trItems, trY, asOf, cfgFull.minChainCount, rootN, innerSeed);
-      const mFull = fitCohortMembers(trItems, trY, asOf, cfgFull, rootN, innerSeed, sharedStats, sharedInner);
-      const mCore = fitCohortMembers(trItems, trY, asOf, cfgCore, rootN, innerSeed, sharedStats, sharedInner);
+      const sharedStats = computeCohortStats(trItems, trY, asOf, cfgFull.minChainCount, meta);
+      const sharedInner = buildInnerOofCache(trItems, trY, asOf, cfgFull.minChainCount, meta, innerSeed);
+      const mFull = fitCohortMembers(trItems, trY, asOf, cfgFull, meta, innerSeed, sharedStats, sharedInner);
+      const mCore = fitCohortMembers(trItems, trY, asOf, cfgCore, meta, innerSeed, sharedStats, sharedInner);
       for (const i of teIdx) {
         const p = cohortSet[i]!;
         const r = p.slug.split('-')[0] ?? '';
@@ -1769,6 +1849,7 @@ function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: Fitted
     useGbdt: true,
     logregWeight: model.logreg_weight,
     rootAll: true,
+    useLineage: true,
   };
   const r = p.slug.split('-')[0] ?? '';
   const hasSib = r.length >= 4 && (model.stats.rootStats.get(r)?.n ?? 0) >= 1;
@@ -1820,7 +1901,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     };
   }
 
-  // 1. 119-Fold LOOCV for point valuation + conformal-leverage P10-P90 residual quantiles
+  // 1. Peer-level LOOCV for point valuation + conformal-leverage P10-P90 residual quantiles
   const looPreds: number[] = [];
   const looActuals: number[] = [];
   const looErrs: number[] = [];
@@ -1919,12 +2000,13 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     logregWeight: 1.0,
     rootAll: false,
   };
-  // Core track: no label-derived sibling features (suite size is label-free, counted over the whole snapshot).
+  // Core track: no label-derived sibling features (suite size & lineage are label-free, counted over the whole snapshot).
   const cfgNoSibEns: CohortEvalConfig = {
     ...cfgGrpL2,
     useGbdt: true,
     logregWeight: knobs.cohort_logreg_weight,
     rootAll: true,
+    useLineage: true,
   };
   const cfgSibLin: CohortEvalConfig = {
     ...cfgGrpL2,
@@ -1935,6 +2017,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     useGbdt: true,
     logregWeight: knobs.cohort_logreg_weight,
     rootAll: true,
+    useLineage: true,
   };
 
   const asOf = snapshot.as_of;
@@ -1999,7 +2082,8 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
 
   // In-sample vs cross-fit scoring simulation (gated production track): held-out no-token rows retrained on with label 0.
   const negIdx = bdIdx.filter((i) => cohortLabels[i] === 0);
-  const rootNAll = rootCountsOf(cohortSet);
+  const metaAll = cohortGlobalMetaOf(cohortSet, asOf);
+  const rootNAll = metaAll.rootN;
   const boardWithSib = negIdx.filter((i) => {
     const r = cohortSet[i]!.slug.split('-')[0] ?? '';
     return r.length >= 4 && (rootNAll.get(r) ?? 0) >= 2;
@@ -2026,10 +2110,10 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const avg = (a: number[]): number => a.reduce((x, y) => x + y, 0) / a.length;
 
   // Fit full-snapshot members (fallback for rows outside cohort) and cross-fitted gated board scores.
-  const fullStats = computeCohortStats(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, rootNAll);
-  const fullInner = buildInnerOofCache(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, rootNAll, 777);
-  const fullMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgV3, rootNAll, 777, fullStats, fullInner);
-  const coreMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgNoSibEns, rootNAll, 777, fullStats, fullInner);
+  const fullStats = computeCohortStats(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, metaAll);
+  const fullInner = buildInnerOofCache(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, metaAll, 777);
+  const fullMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgV3, metaAll, 777, fullStats, fullInner);
+  const coreMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgNoSibEns, metaAll, 777, fullStats, fullInner);
   const fullW = fullMembers.weights;
   const fullGbdtModels = fullMembers.gbdt ?? [];
   const coreW = coreMembers.weights;
