@@ -11,10 +11,12 @@
 //      clamped 7d momentum (w = 0.10 on [-30%, +60%]) is retained.
 //   3. Per-protocol P10-P90 uncertainty intervals (value_low_usd, value_high_usd) are derived
 //      deterministically from LOOCV conformal-leverage residual quantiles.
-//   4. A deterministic 75/25 ensemble of Grouped-L2 Logistic Regression (IRLS, core lambda=2.0,
-//      one-hot lambda=6.0) and a 3-bag depth-2 Newton GBDT (inner 5-fold OOF target encoding)
-//      estimates historical cohort token share across all non-CEX protocols from age spline,
-//      TVL, 7d momentum regime, chains, category, structural hygiene flags, and training-fold
+//   4. A deterministic 55/20/25 3-family ensemble of Grouped-L2 Logistic Regression (IRLS,
+//      core lambda=2.0, one-hot lambda=6.0), a 3-bag depth-2 Newton GBDT (inner 5-fold OOF
+//      target encoding), and an Exact Cholesky RBF Kernel Ridge classifier (gamma=0.8/d,
+//      lambda=1.2 on standardized features) estimates historical cohort token share across all
+//      non-CEX protocols from age spline + <6m regime, TVL, 7d momentum regime, chains &
+//      chain ecosystem size, category, own-chain/structural hygiene flags, and training-fold
 //      leave-one-out sibling-suite token status (historical cohort rate, never a prediction
 //      of whether or when a protocol issues a token).
 //   5. Concrete 7-step farm plans compute explicit capital, gas bands, cadence, and hold
@@ -60,6 +62,8 @@ export interface ModelKnobs {
   cohort_core_l2_lambda: number;
   cohort_onehot_l2_lambda: number;
   cohort_logreg_weight: number;
+  cohort_gbdt_weight: number;
+  cohort_krr_weight: number;
 }
 
 export const DEFAULT_KNOBS: ModelKnobs = {
@@ -78,7 +82,9 @@ export const DEFAULT_KNOBS: ModelKnobs = {
   cohort_l2_lambda: 5.0,
   cohort_core_l2_lambda: 2.0,
   cohort_onehot_l2_lambda: 6.0,
-  cohort_logreg_weight: 0.75,
+  cohort_logreg_weight: 0.55,
+  cohort_gbdt_weight: 0.20,
+  cohort_krr_weight: 0.25,
 };
 
 export interface CategoryMultipleFit {
@@ -133,6 +139,10 @@ export interface ValidationMetrics {
   cohort_cv4_auc: number;
   cohort_cv4_brier: number;
   cohort_cv4_ece: number;
+  cohort_cv4_p100_pct: number;
+  cohort_cv4_d10_pct: number;
+  cohort_cv4_d10_lift: number;
+  cohort_cv4_d1_pct: number;
   cohort_base_brier: number;
   cohort_brier_skill_pct: number;
   cohort_core_cv4_brier: number;
@@ -151,8 +161,10 @@ export interface ValidationMetrics {
   cohort_core_group5x4_auc: number;
   cohort_core_logit_rep5x4_auc: number;
   cohort_core_gbdt_rep5x4_auc: number;
+  cohort_core_krr_rep5x4_auc: number;
   cohort_core_logit_group5x4_auc: number;
   cohort_core_gbdt_group5x4_auc: number;
+  cohort_core_krr_group5x4_auc: number;
   cohort_bd_cv4_auc: number;
   cohort_bd_rep5x4_auc: number;
   cohort_bd_group5x4_auc: number;
@@ -187,14 +199,28 @@ export interface GbdtModel {
   trees: GbdtNode[];
 }
 
+export interface RbfKrrModel {
+  mu: Float64Array;
+  sig: Float64Array;
+  mult: Float64Array;
+  Xtr: Float64Array[];
+  alpha: Float64Array;
+  yMean: number;
+  gamma: number;
+}
+
 export interface FittedCohortModel {
   stats: CohortStats;
   weights: number[];
   gbdt_models: GbdtModel[];
+  krr_model: RbfKrrModel | null;
   core_weights: number[];
   core_gbdt_models: GbdtModel[];
+  core_krr_model: RbfKrrModel | null;
   gate_sib_weight: number;
   logreg_weight: number;
+  gbdt_weight: number;
+  krr_weight: number;
   train_slugs: Set<string>;
   /** Cross-fitted (never saw own label) averaged gated blend logit per cohort slug. */
   crossfit_logit: Map<string, number>;
@@ -387,7 +413,7 @@ export interface DashboardPayload {
   excluded_sample: ExcludedRow[];
 }
 
-export const MODEL_VERSION = 'empirical-huber-eb-v4';
+export const MODEL_VERSION = 'empirical-huber-eb-v5';
 
 const MS_PER_DAY = 86_400_000;
 const EXCLUDED_CATEGORIES = new Set([
@@ -949,9 +975,11 @@ interface CohortGlobalMeta {
 }
 
 interface CohortStats {
+  /** Training-fold row count (used for dynamic snapshot-adaptive thresholds). */
+  trainCount: number;
   /** Label-free root-slug counts over the whole snapshot (transductive; no labels used). */
   rootN: ReadonlyMap<string, number>;
-  /** Label-free suite lineage metadata over the whole snapshot (R2-1A). */
+  /** Label-free suite lineage metadata over the whole snapshot. */
   suite: ReadonlyMap<string, SuiteMeta>;
   /** Dynamic 85th-percentile known age in years over the snapshot cohort. */
   ogAgeY: number;
@@ -975,13 +1003,18 @@ interface CohortEvalConfig {
   verAny: boolean;
   useSibTok: boolean;
   useGbdt: boolean;
+  useKrr?: boolean;
   logregWeight: number;
+  gbdtWeight?: number;
+  krrWeight?: number;
   /** Count suite siblings from every snapshot row (label-free) instead of the training fold only. */
   rootAll: boolean;
-  /** Label-free suite lineage maturity & scale features (R2-1A). */
+  /** Label-free suite lineage maturity & scale features. */
   useLineage?: boolean;
-  /** Label-free domain entity & receipt-ticker lexicon flags (R2-2B). */
+  /** Label-free domain entity & receipt-ticker lexicon flags. */
   useLexicon?: boolean;
+  /** Label-free chain-ecosystem size, dynamic own-chain flag & early (<6m) regime. */
+  useEcoAge?: boolean;
 }
 
 const REPEATED_CV_SEEDS = [101, 202, 303, 404, 505] as const;
@@ -1162,6 +1195,7 @@ function computeCohortStats(
     .sort(cmpCodeUnit);
 
   return {
+    trainCount: n,
     rootN: meta.rootN,
     suite: meta.suite,
     ogAgeY: meta.ogAgeY,
@@ -1177,6 +1211,37 @@ function computeCohortStats(
     topCats,
     topChains,
   };
+}
+
+/** Label-free dynamic own-chain flag, training-fold chain ecosystem size (max/min log count), and <6m early-cohort flag. */
+function extractEcoAgeFeatures(p: SnapshotProtocol, asOf: string, stats: CohortStats): [number, number, number, number] {
+  const ch0Full = p.chains[0] ?? '';
+  const ownThresh = Math.max(4, Math.round(stats.trainCount * 0.017));
+  const ch0Word = ch0Full.toLowerCase().split(/\s+/)[0] ?? '';
+  const isOwn =
+    p.category === 'Chain' ||
+    (p.chains.length === 1 &&
+      (stats.chainStats.get(ch0Full)?.n ?? 0) < ownThresh &&
+      ch0Word.length >= 4 &&
+      (p.slug.includes(ch0Word) || p.name.toLowerCase().includes(ch0Word)))
+      ? 1
+      : 0;
+  let maxCnt = 1;
+  let minCnt = Infinity;
+  if (p.chains.length > 0) {
+    for (const ch of p.chains) {
+      const cnt = Math.max(1, stats.chainStats.get(ch)?.n ?? 1);
+      if (cnt > maxCnt) maxCnt = cnt;
+      if (cnt < minCnt) minCnt = cnt;
+    }
+  } else {
+    minCnt = 1;
+  }
+  const maxEco = Math.log(maxCnt) - 4.0;
+  const minEco = Math.log(minCnt) - 4.0;
+  const ag = ageInDays(asOf, p.listed_at);
+  const young6m = ag !== null && ag < 180 ? 1 : 0;
+  return [isOwn, maxEco, minEco, young6m];
 }
 
 function ebLogitOffset(map: ReadonlyMap<string, CountPos>, key: string, globalRate: number, priorM: number): number {
@@ -1276,6 +1341,9 @@ function extractCohortLinFeatures(
 
   for (const tc of stats.topCats) add(cat === tc ? 1 : 0, oL);
   for (const ch of stats.topChains) add(p.chains.includes(ch) ? 1 : 0, oL);
+  if (cfg.useEcoAge) {
+    for (const v of extractEcoAgeFeatures(p, asOf, stats)) add(v, cL);
+  }
   return { f, pen };
 }
 
@@ -1289,6 +1357,7 @@ function extractCohortTreeFeatures(
   rootAll: boolean,
   useLineage = false,
   useLexicon = false,
+  useEcoAge = false,
 ): number[] {
   const age = ageInDays(asOf, p.listed_at);
   const known = age !== null ? 1 : 0;
@@ -1363,6 +1432,9 @@ function extractCohortTreeFeatures(
   }
   if (useSibTok) {
     f.push(otherPos > 0 ? 1 : 0, Math.log(1 + otherPos) - Math.log(1 + otherNeg));
+  }
+  if (useEcoAge) {
+    f.push(...extractEcoAgeFeatures(p, asOf, stats));
   }
   return f;
 }
@@ -1633,6 +1705,116 @@ function buildInnerOofCache(
   return { innerFolds, innerStats };
 }
 
+/** Exact deterministic Cholesky solver for SPD system A x = b (flat row-major Float64Array for cache locality). */
+function solveCholeskyFlat(A: Float64Array, n: number, b: Float64Array): Float64Array {
+  const L = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    const iOff = i * n;
+    for (let j = 0; j <= i; j++) {
+      const jOff = j * n;
+      let sum = A[iOff + j]!;
+      for (let k = 0; k < j; k++) sum -= L[iOff + k]! * L[jOff + k]!;
+      L[iOff + j] = i === j ? Math.sqrt(Math.max(1e-12, sum)) : sum / L[jOff + j]!;
+    }
+  }
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const iOff = i * n;
+    let sum = b[i]!;
+    for (let k = 0; k < i; k++) sum -= L[iOff + k]! * y[k]!;
+    y[i] = sum / L[iOff + i]!;
+  }
+  const x = new Float64Array(n);
+  for (let i = n - 1; i >= 0; i--) {
+    let sum = y[i]!;
+    for (let k = i + 1; k < n; k++) sum -= L[k * n + i]! * x[k]!;
+    x[i] = sum / L[i * n + i]!;
+  }
+  return x;
+}
+
+/** Deterministic Exact Cholesky RBF Kernel Ridge classifier on standardized linear features (gamma=0.8/d, lam=1.2). */
+function fitRbfKrr(
+  trLin: readonly { f: number[]; pen: number[] }[],
+  trY: readonly number[],
+  coreLam: number,
+  gammaScale = 0.8,
+  lam = 1.2,
+  ohScale = 0.5,
+): RbfKrrModel {
+  const n = trLin.length;
+  const pens = trLin[0]!.pen;
+  const d = pens.length - 1;
+  const mu = new Float64Array(d);
+  const sig = new Float64Array(d);
+  const mult = new Float64Array(d);
+  for (let j = 0; j < d; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += trLin[i]!.f[j + 1]!;
+    mu[j] = s / Math.max(1, n);
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = trLin[i]!.f[j + 1]! - mu[j]!;
+      v += dx * dx;
+    }
+    sig[j] = Math.sqrt(v / Math.max(1, n)) || 1;
+    mult[j] = pens[j + 1]! > coreLam ? ohScale : 1.0;
+  }
+  const Xtr: Float64Array[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const row = trLin[i]!.f;
+    const out = new Float64Array(d);
+    for (let j = 0; j < d; j++) out[j] = ((row[j + 1]! - mu[j]!) / sig[j]!) * mult[j]!;
+    Xtr[i] = out;
+  }
+  const gamma = gammaScale / Math.max(1, d);
+  // Precompute squared norms so ||xi - xj||^2 = ni + nj - 2*dot(xi, xj) (faster inner loop, mathematically identical).
+  const norms = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const xi = Xtr[i]!;
+    let s = 0;
+    for (let k = 0; k < d; k++) s += xi[k]! * xi[k]!;
+    norms[i] = s;
+  }
+  const K = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    const iOff = i * n;
+    K[iOff + i] = 1 + lam;
+    const xi = Xtr[i]!;
+    const ni = norms[i]!;
+    for (let j = 0; j < i; j++) {
+      const xj = Xtr[j]!;
+      let dot = 0;
+      for (let k = 0; k < d; k++) dot += xi[k]! * xj[k]!;
+      const sq = Math.max(0, ni + norms[j]! - 2 * dot);
+      K[iOff + j] = Math.exp(-gamma * sq);
+    }
+  }
+  const yMean = trY.reduce((s, v) => s + v, 0) / Math.max(1, n);
+  const yCent = new Float64Array(n);
+  for (let i = 0; i < n; i++) yCent[i] = trY[i]! - yMean;
+  const alpha = solveCholeskyFlat(K, n, yCent);
+  return { mu, sig, mult, Xtr, alpha, yMean, gamma };
+}
+
+function predictRbfKrr(model: RbfKrrModel, xLin: readonly number[]): number {
+  const d = model.mu.length;
+  const xt = new Float64Array(d);
+  for (let j = 0; j < d; j++) xt[j] = ((xLin[j + 1]! - model.mu[j]!) / model.sig[j]!) * model.mult[j]!;
+  let p = model.yMean;
+  const n = model.Xtr.length;
+  for (let i = 0; i < n; i++) {
+    const xi = model.Xtr[i]!;
+    let sq = 0;
+    for (let k = 0; k < d; k++) {
+      const dd = xt[k]! - xi[k]!;
+      sq += dd * dd;
+    }
+    p += model.alpha[i]! * Math.exp(-model.gamma * sq);
+  }
+  return logit(p);
+}
+
 function fitGbdtBagWithInnerOof(
   trItems: readonly SnapshotProtocol[],
   trY: readonly number[],
@@ -1655,12 +1837,13 @@ function fitGbdtBagWithInnerOof(
       cfg.rootAll,
       Boolean(cfg.useLineage),
       Boolean(cfg.useLexicon),
+      Boolean(cfg.useEcoAge),
     ),
   );
   return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdt(Xtr, trY, seed));
 }
 
-/** Fit LogReg + GBDT on (trItems, trY) and return a scorer for held-out rows (blend logit components). */
+/** Fit LogReg + GBDT + RBF-KRR on (trItems, trY) and return a scorer for held-out rows (blend logit components). */
 function fitCohortMembers(
   trItems: readonly SnapshotProtocol[],
   trY: readonly number[],
@@ -1670,7 +1853,7 @@ function fitCohortMembers(
   innerSeed: number,
   sharedStats?: CohortStats,
   sharedInner?: InnerOofCache,
-): { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null } {
+): { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null; krr: RbfKrrModel | null } {
   const stats = sharedStats ?? computeCohortStats(trItems, trY, asOf, cfg.minChainCount, meta);
   const trLin = trItems.map((p, idx) => extractCohortLinFeatures(p, asOf, stats, true, trY[idx]!, cfg));
   const weights = fitL2LogReg(
@@ -1679,7 +1862,8 @@ function fitCohortMembers(
     trLin[0]!.pen,
   );
   const gbdt = cfg.useGbdt ? fitGbdtBagWithInnerOof(trItems, trY, asOf, cfg, meta, innerSeed, sharedInner) : null;
-  return { stats, weights, gbdt };
+  const krr = cfg.useKrr ? fitRbfKrr(trLin, trY, cfg.coreLam) : null;
+  return { stats, weights, gbdt, krr };
 }
 
 /** True for row i iff at least one other protocol in its training folds shares its root slug (len >= 4). */
@@ -1707,17 +1891,18 @@ function gateCohortOof(fullOof: CohortOof, coreOof: CohortOof, hasSib: readonly 
   return {
     zL: fullOof.zL.map((v, i) => (hasSib[i] ? wFull * v + (1 - wFull) * coreOof.zL[i]! : coreOof.zL[i]!)),
     zG: fullOof.zG.map((v, i) => (hasSib[i] ? wFull * v + (1 - wFull) * coreOof.zG[i]! : coreOof.zG[i]!)),
+    zK: fullOof.zK.map((v, i) => (hasSib[i] ? wFull * v + (1 - wFull) * coreOof.zK[i]! : coreOof.zK[i]!)),
   };
 }
 
 function scoreCohortMembers(
-  m: { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null },
+  m: { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null; krr: RbfKrrModel | null },
   p: SnapshotProtocol,
   asOf: string,
   cfg: CohortEvalConfig,
   isMember: boolean,
   ySelf: number,
-): { zL: number; zG: number } {
+): { zL: number; zG: number; zK: number } {
   const { f: xL } = extractCohortLinFeatures(p, asOf, m.stats, isMember, ySelf, cfg);
   let zL = 0;
   for (let j = 0; j < m.weights.length; j++) zL += m.weights[j]! * xL[j]!;
@@ -1733,17 +1918,28 @@ function scoreCohortMembers(
       cfg.rootAll,
       Boolean(cfg.useLineage),
       Boolean(cfg.useLexicon),
+      Boolean(cfg.useEcoAge),
     );
     zG = 0;
     for (const g of m.gbdt) zG += predictNewtonGbdt(g, xT);
     zG /= m.gbdt.length;
   }
-  return { zL, zG };
+  const zK = m.krr !== null ? predictRbfKrr(m.krr, xL) : zL;
+  return { zL, zG, zK };
 }
 
 interface CohortOof {
   zL: number[];
   zG: number[];
+  zK: number[];
+}
+
+function cfgWeights(cfg: CohortEvalConfig): [number, number, number] {
+  if (!cfg.useGbdt && !cfg.useKrr) return [1, 0, 0];
+  if (cfg.useKrr) {
+    return [cfg.logregWeight, cfg.gbdtWeight ?? 0.20, cfg.krrWeight ?? 0.25];
+  }
+  return [cfg.logregWeight, 1 - cfg.logregWeight, 0];
 }
 
 /**
@@ -1762,6 +1958,7 @@ function evalCohortOof(
   const meta = cohortGlobalMetaOf(cohortSet, asOf);
   const zL = new Array<number>(n).fill(0);
   const zG = new Array<number>(n).fill(0);
+  const zK = new Array<number>(n).fill(0);
   for (let f = 0; f < 4; f++) {
     const trIdx: number[] = [];
     const teIdx: number[] = [];
@@ -1784,13 +1981,65 @@ function evalCohortOof(
       const sc = scoreCohortMembers(m, cohortSet[i]!, asOf, cfg, mem, labels[i]!);
       zL[i] = sc.zL;
       zG[i] = sc.zG;
+      zK[i] = sc.zK;
     }
   }
-  return { zL, zG };
+  return { zL, zG, zK };
 }
 
-function blendLogit(o: CohortOof, wLogit: number): number[] {
-  return o.zL.map((v, i) => wLogit * v + (1 - wLogit) * o.zG[i]!);
+/** Jointly evaluate core & full OOF logits sharing fold statistics and inner-OOF caches (exact same math, faster). */
+function evalCohortPairOof(
+  cohortSet: readonly SnapshotProtocol[],
+  folds: readonly number[],
+  asOf: string,
+  cfgCore: CohortEvalConfig,
+  cfgFull: CohortEvalConfig,
+  inSampleNeg = false,
+): { core: CohortOof; full: CohortOof } {
+  const n = cohortSet.length;
+  const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
+  const meta = cohortGlobalMetaOf(cohortSet, asOf);
+  const cL = new Array<number>(n).fill(0);
+  const cG = new Array<number>(n).fill(0);
+  const cK = new Array<number>(n).fill(0);
+  const fL = new Array<number>(n).fill(0);
+  const fG = new Array<number>(n).fill(0);
+  const fK = new Array<number>(n).fill(0);
+  for (let f = 0; f < 4; f++) {
+    const trIdx: number[] = [];
+    const teIdx: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (folds[i] === f) {
+        teIdx.push(i);
+        if (inSampleNeg && labels[i] === 0) trIdx.push(i);
+      } else trIdx.push(i);
+    }
+    const trItems = trIdx.map((i) => cohortSet[i]!);
+    const trY = trIdx.map((i) => labels[i]!);
+    const sharedStats = computeCohortStats(trItems, trY, asOf, cfgCore.minChainCount, meta);
+    const sharedInner = buildInnerOofCache(trItems, trY, asOf, cfgCore.minChainCount, meta, 777 + f);
+    const mCore = fitCohortMembers(trItems, trY, asOf, cfgCore, meta, 777 + f, sharedStats, sharedInner);
+    const mFull = fitCohortMembers(trItems, trY, asOf, cfgFull, meta, 777 + f, sharedStats, sharedInner);
+    for (const i of teIdx) {
+      const mem = inSampleNeg && labels[i] === 0;
+      const sc = scoreCohortMembers(mCore, cohortSet[i]!, asOf, cfgCore, mem, labels[i]!);
+      cL[i] = sc.zL;
+      cG[i] = sc.zG;
+      cK[i] = sc.zK;
+      const sf = scoreCohortMembers(mFull, cohortSet[i]!, asOf, cfgFull, mem, labels[i]!);
+      fL[i] = sf.zL;
+      fG[i] = sf.zG;
+      fK[i] = sf.zK;
+    }
+  }
+  return {
+    core: { zL: cL, zG: cG, zK: cK },
+    full: { zL: fL, zG: fG, zK: fK },
+  };
+}
+
+function blendLogit(o: CohortOof, wLogit: number, wGbdt = 1 - wLogit, wKrr = 0): number[] {
+  return o.zL.map((v, i) => wLogit * v + wGbdt * o.zG[i]! + wKrr * o.zK[i]!);
 }
 
 function brierOf(z: readonly number[], labels: readonly number[]): number {
@@ -1817,10 +2066,12 @@ function summarizeOof(
   labels: readonly number[],
   bdIdx: readonly number[],
   wLogit: number,
+  wGbdt = 1 - wLogit,
+  wKrr = 0,
 ): RepSummary {
-  const aucs = oofs.map((o) => computeRocAuc(blendLogit(o, wLogit), labels));
-  const bds = oofs.map((o) => aucOver(blendLogit(o, wLogit), labels, bdIdx));
-  const briers = oofs.map((o) => brierOf(blendLogit(o, wLogit), labels));
+  const aucs = oofs.map((o) => computeRocAuc(blendLogit(o, wLogit, wGbdt, wKrr), labels));
+  const bds = oofs.map((o) => aucOver(blendLogit(o, wLogit, wGbdt, wKrr), labels, bdIdx));
+  const briers = oofs.map((o) => brierOf(blendLogit(o, wLogit, wGbdt, wKrr), labels));
   const mean = (a: number[]): number => a.reduce((s, v) => s + v, 0) / a.length;
   const meanAuc = mean(aucs);
   const stdAuc = Math.sqrt(aucs.reduce((s, v) => s + (v - meanAuc) ** 2, 0) / aucs.length);
@@ -1835,7 +2086,8 @@ function evalCohortEnsemble(
 ): { auc: number; brier: number } {
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const o = evalCohortOof(cohortSet, folds, asOf, cfg);
-  const z = blendLogit(o, cfg.useGbdt ? cfg.logregWeight : 1);
+  const [wL, wG, wK] = cfgWeights(cfg);
+  const z = blendLogit(o, wL, wG, wK);
   return { auc: computeRocAuc(z, labels), brier: brierOf(z, labels) };
 }
 
@@ -1847,7 +2099,8 @@ function evalRepeatedCohort(
 ): { meanAuc: number; stdAuc: number; meanBrier: number } {
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const oofs = foldsList.map((folds) => evalCohortOof(cohortSet, folds, asOf, cfg));
-  const s = summarizeOof(oofs, labels, labels.map((_, i) => i), cfg.useGbdt ? cfg.logregWeight : 1);
+  const [wL, wG, wK] = cfgWeights(cfg);
+  const s = summarizeOof(oofs, labels, labels.map((_, i) => i), wL, wG, wK);
   return { meanAuc: s.meanAuc, stdAuc: s.stdAuc, meanBrier: s.meanBrier };
 }
 
@@ -1867,6 +2120,8 @@ function crossFitCohortLogits(
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const meta = cohortGlobalMetaOf(cohortSet, asOf);
   const acc = new Float64Array(n);
+  const [wFL, wFG, wFK] = cfgWeights(cfgFull);
+  const [wCL, wCG, wCK] = cfgWeights(cfgCore);
   for (const seed of CROSSFIT_SEEDS) {
     const folds = makeSeededStratifiedFolds(cohortSet, seed, CROSSFIT_FOLDS);
     for (let f = 0; f < CROSSFIT_FOLDS; f++) {
@@ -1887,16 +2142,16 @@ function crossFitCohortLogits(
         let z: number;
         if (hasSib && wFull >= 1) {
           const sf = scoreCohortMembers(mFull, p, asOf, cfgFull, false, labels[i]!);
-          z = cfgFull.logregWeight * sf.zL + (1 - cfgFull.logregWeight) * sf.zG;
+          z = wFL * sf.zL + wFG * sf.zG + wFK * sf.zK;
         } else if (hasSib) {
           const sf = scoreCohortMembers(mFull, p, asOf, cfgFull, false, labels[i]!);
           const sc = scoreCohortMembers(mCore, p, asOf, cfgCore, false, labels[i]!);
-          const zF = cfgFull.logregWeight * sf.zL + (1 - cfgFull.logregWeight) * sf.zG;
-          const zC = cfgCore.logregWeight * sc.zL + (1 - cfgCore.logregWeight) * sc.zG;
+          const zF = wFL * sf.zL + wFG * sf.zG + wFK * sf.zK;
+          const zC = wCL * sc.zL + wCG * sc.zG + wCK * sc.zK;
           z = wFull * zF + (1 - wFull) * zC;
         } else {
           const sc = scoreCohortMembers(mCore, p, asOf, cfgCore, false, labels[i]!);
-          z = cfgCore.logregWeight * sc.zL + (1 - cfgCore.logregWeight) * sc.zG;
+          z = wCL * sc.zL + wCG * sc.zG + wCK * sc.zK;
         }
         acc[i] = acc[i]! + z;
       }
@@ -1951,38 +2206,42 @@ function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: Fitted
   // Cohort rows are served from cross-fitted gated logits (models that never saw the row's own label).
   const cf = model.crossfit_logit.get(p.slug);
   if (cf !== undefined) return clamp(sigmoid(cf), 0.02, 0.98);
-  const cfgBase = {
+  const cfgBase: Omit<CohortEvalConfig, 'useSibTok'> = {
     coreLam: knobs.cohort_core_l2_lambda,
     ohLam: knobs.cohort_onehot_l2_lambda,
     minChainCount: 5,
     verAny: true,
     useGbdt: true,
+    useKrr: true,
     logregWeight: model.logreg_weight,
+    gbdtWeight: model.gbdt_weight,
+    krrWeight: model.krr_weight,
     rootAll: true,
     useLineage: true,
     useLexicon: true,
+    useEcoAge: true,
   };
   const r = p.slug.split('-')[0] ?? '';
   const hasSib = r.length >= 4 && (model.stats.rootStats.get(r)?.n ?? 0) >= 1;
   const scCore = scoreCohortMembers(
-    { stats: model.stats, weights: model.core_weights, gbdt: model.core_gbdt_models },
+    { stats: model.stats, weights: model.core_weights, gbdt: model.core_gbdt_models, krr: model.core_krr_model },
     p,
     asOf,
     { ...cfgBase, useSibTok: false },
     false,
     0,
   );
-  const zCore = model.logreg_weight * scCore.zL + (1 - model.logreg_weight) * scCore.zG;
+  const zCore = model.logreg_weight * scCore.zL + model.gbdt_weight * scCore.zG + model.krr_weight * scCore.zK;
   if (!hasSib) return clamp(sigmoid(zCore), 0.02, 0.98);
   const scFull = scoreCohortMembers(
-    { stats: model.stats, weights: model.weights, gbdt: model.gbdt_models },
+    { stats: model.stats, weights: model.weights, gbdt: model.gbdt_models, krr: model.krr_model },
     p,
     asOf,
     { ...cfgBase, useSibTok: true },
     false,
     0,
   );
-  const zFull = model.logreg_weight * scFull.zL + (1 - model.logreg_weight) * scFull.zG;
+  const zFull = model.logreg_weight * scFull.zL + model.gbdt_weight * scFull.zG + model.krr_weight * scFull.zK;
   return clamp(sigmoid(model.gate_sib_weight * zFull + (1 - model.gate_sib_weight) * zCore), 0.02, 0.98);
 }
 
@@ -2145,14 +2404,18 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     logregWeight: 1.0,
     rootAll: false,
   };
-  // Core track: no label-derived sibling features (suite size, lineage 1A & lexicon 2B are label-free).
+  // Core track: no label-derived sibling features (suite size, lineage, entity lexicon & chain-ecosystem/age features are label-free).
   const cfgNoSibEns: CohortEvalConfig = {
     ...cfgGrpL2,
     useGbdt: true,
+    useKrr: true,
     logregWeight: knobs.cohort_logreg_weight,
+    gbdtWeight: knobs.cohort_gbdt_weight,
+    krrWeight: knobs.cohort_krr_weight,
     rootAll: true,
     useLineage: true,
     useLexicon: true,
+    useEcoAge: true,
   };
   const cfgSibLin: CohortEvalConfig = {
     ...cfgGrpL2,
@@ -2161,10 +2424,14 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const cfgV3: CohortEvalConfig = {
     ...cfgSibLin,
     useGbdt: true,
+    useKrr: true,
     logregWeight: knobs.cohort_logreg_weight,
+    gbdtWeight: knobs.cohort_gbdt_weight,
+    krrWeight: knobs.cohort_krr_weight,
     rootAll: true,
     useLineage: true,
     useLexicon: true,
+    useEcoAge: true,
   };
 
   const asOf = snapshot.as_of;
@@ -2172,7 +2439,9 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const boardSlugs = new Set(classifyProtocols(snapshot).candidates.map((c) => c.protocol.slug));
   // Bd = positives (token recorded) vs the no-token rows that can actually appear on the board.
   const bdIdx = allIdx.filter((i) => cohortLabels[i] === 1 || boardSlugs.has(cohortSet[i]!.slug));
-  const wBlend = knobs.cohort_logreg_weight;
+  const wL = knobs.cohort_logreg_weight;
+  const wG = knobs.cohort_gbdt_weight;
+  const wK = knobs.cohort_krr_weight;
 
   const cohV1 = evalLegacyCohortSplit(cohortSet, cohortFolds, asOf);
   const cohV2 = evalCohortEnsemble(cohortSet, cohortFolds, asOf, cfgV2);
@@ -2187,12 +2456,15 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const grpSibLin = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgSibLin);
 
   // Core (sibling-label-free), ungated full, and gated two-model blend (production) OOF logits.
-  const coreB = evalCohortOof(cohortSet, cohortFolds, asOf, cfgNoSibEns);
-  const fullB = evalCohortOof(cohortSet, cohortFolds, asOf, cfgV3);
-  const coreR = repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibEns));
-  const coreG = grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibEns));
-  const fullR = repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgV3));
-  const fullG = grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgV3));
+  const pairB = evalCohortPairOof(cohortSet, cohortFolds, asOf, cfgNoSibEns, cfgV3);
+  const coreB = pairB.core;
+  const fullB = pairB.full;
+  const pairsR = repFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3));
+  const pairsG = grpFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3));
+  const coreR = pairsR.map((p) => p.core);
+  const fullR = pairsR.map((p) => p.full);
+  const coreG = pairsG.map((p) => p.core);
+  const fullG = pairsG.map((p) => p.full);
 
   const sibMaskB = hasTrainSiblingMask(cohortSet, cohortFolds, 4);
   const sibMasksR = repFoldsList.map((f) => hasTrainSiblingMask(cohortSet, f, 4));
@@ -2201,17 +2473,17 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const gatedR = fullR.map((o, k) => gateCohortOof(o, coreR[k]!, sibMasksR[k]!, COHORT_GATE_SIB_WEIGHT));
   const gatedG = fullG.map((o, k) => gateCohortOof(o, coreG[k]!, sibMasksG[k]!, COHORT_GATE_SIB_WEIGHT));
 
-  const cohFinalZ = blendLogit(gatedB, wBlend);
+  const cohFinalZ = blendLogit(gatedB, wL, wG, wK);
   const cohFinal = { auc: computeRocAuc(cohFinalZ, cohortLabels), brier: brierOf(cohFinalZ, cohortLabels) };
-  const coreBZ = blendLogit(coreB, wBlend);
+  const coreBZ = blendLogit(coreB, wL, wG, wK);
   const coreBAuc = computeRocAuc(coreBZ, cohortLabels);
   const coreBBrier = brierOf(coreBZ, cohortLabels);
   const coreBBd = aucOver(coreBZ, cohortLabels, bdIdx);
   const fullBBd = aucOver(cohFinalZ, cohortLabels, bdIdx);
 
-  // Held-out 10-decile calibration & ECE on blind 4-fold OOF probabilities (read-only audit).
+  // Held-out 10-decile calibration, ECE & decision-grade OOF precision/lift on blind 4-fold probabilities (read-only audit).
   const calOrder = cohFinalZ
-    .map((z, idx) => ({ p: sigmoid(z), y: cohortLabels[idx]!, idx }))
+    .map((z, idx) => ({ p: clamp(sigmoid(z), 0.02, 0.98), y: cohortLabels[idx]!, idx }))
     .sort((a, b) => a.p - b.p || a.idx - b.idx);
   const cohortCalDeciles: CalibrationDecile[] = [];
   let cohortCv4Ece = 0;
@@ -2235,42 +2507,46 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       obs_pct: roundTo(meanY * 100, 1),
     });
   }
-  const repFinal = summarizeOof(gatedR, cohortLabels, bdIdx, wBlend);
-  const grpFinal = summarizeOof(gatedG, cohortLabels, bdIdx, wBlend);
-  const repUngated = summarizeOof(fullR, cohortLabels, bdIdx, wBlend);
-  const grpUngated = summarizeOof(fullG, cohortLabels, bdIdx, wBlend);
-  const repNoSibEns = summarizeOof(coreR, cohortLabels, bdIdx, wBlend);
-  const grpNoSibEns = summarizeOof(coreG, cohortLabels, bdIdx, wBlend);
-  const cfgNoSibOld: CohortEvalConfig = { ...cfgNoSibEns, rootAll: false, useLineage: false, useLexicon: false };
-  const cfgNoSibV4: CohortEvalConfig = { ...cfgNoSibEns, rootAll: true, useLineage: false, useLexicon: false };
-  const coreOldR = summarizeOof(
-    repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibOld)),
-    cohortLabels,
-    bdIdx,
-    wBlend,
-  );
-  const coreOldG = summarizeOof(
-    grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibOld)),
-    cohortLabels,
-    bdIdx,
-    wBlend,
-  );
-  const coreV4R = summarizeOof(
-    repFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibV4)),
-    cohortLabels,
-    bdIdx,
-    wBlend,
-  );
-  const coreV4G = summarizeOof(
-    grpFoldsList.map((f) => evalCohortOof(cohortSet, f, asOf, cfgNoSibV4)),
-    cohortLabels,
-    bdIdx,
-    wBlend,
-  );
-  const coreLogitR = summarizeOof(coreR, cohortLabels, bdIdx, 1);
-  const coreGbdtR = summarizeOof(coreR, cohortLabels, bdIdx, 0);
-  const coreLogitG = summarizeOof(coreG, cohortLabels, bdIdx, 1);
-  const coreGbdtG = summarizeOof(coreG, cohortLabels, bdIdx, 0);
+  const top100N = Math.min(100, calOrder.length);
+  let top100Pos = 0;
+  for (let k = calOrder.length - top100N; k < calOrder.length; k++) top100Pos += calOrder[k]!.y;
+  const cohortCv4P100 = top100N > 0 ? (top100Pos / top100N) * 100 : 0;
+  const cohortCv4D10 = cohortCalDeciles[9]?.obs_pct ?? 0;
+  const cohortCv4D1 = cohortCalDeciles[0]?.obs_pct ?? 0;
+  const cohortCv4D10Lift = globalCohortRate > 0 ? (cohortCv4D10 / 100) / globalCohortRate : 1;
+
+  const repFinal = summarizeOof(gatedR, cohortLabels, bdIdx, wL, wG, wK);
+  const grpFinal = summarizeOof(gatedG, cohortLabels, bdIdx, wL, wG, wK);
+  const repUngated = summarizeOof(fullR, cohortLabels, bdIdx, wL, wG, wK);
+  const grpUngated = summarizeOof(fullG, cohortLabels, bdIdx, wL, wG, wK);
+  const repNoSibEns = summarizeOof(coreR, cohortLabels, bdIdx, wL, wG, wK);
+  const grpNoSibEns = summarizeOof(coreG, cohortLabels, bdIdx, wL, wG, wK);
+  const cfgNoSibPrev: CohortEvalConfig = {
+    ...cfgGrpL2,
+    useGbdt: true,
+    useKrr: false,
+    logregWeight: 0.75,
+    rootAll: true,
+    useLineage: true,
+    useLexicon: true,
+    useEcoAge: false,
+  };
+  const cfgNoSibEco2: CohortEvalConfig = {
+    ...cfgNoSibPrev,
+    useEcoAge: true,
+  };
+  const prevEcoPairsR = repFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibPrev, cfgNoSibEco2));
+  const prevEcoPairsG = grpFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibPrev, cfgNoSibEco2));
+  const corePrevR = summarizeOof(prevEcoPairsR.map((p) => p.core), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const corePrevG = summarizeOof(prevEcoPairsG.map((p) => p.core), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const coreEco2R = summarizeOof(prevEcoPairsR.map((p) => p.full), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const coreEco2G = summarizeOof(prevEcoPairsG.map((p) => p.full), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const coreLogitR = summarizeOof(coreR, cohortLabels, bdIdx, 1, 0, 0);
+  const coreGbdtR = summarizeOof(coreR, cohortLabels, bdIdx, 0, 1, 0);
+  const coreKrrR = summarizeOof(coreR, cohortLabels, bdIdx, 0, 0, 1);
+  const coreLogitG = summarizeOof(coreG, cohortLabels, bdIdx, 1, 0, 0);
+  const coreGbdtG = summarizeOof(coreG, cohortLabels, bdIdx, 0, 1, 0);
+  const coreKrrG = summarizeOof(coreG, cohortLabels, bdIdx, 0, 0, 1);
 
   // In-sample vs cross-fit scoring simulation (gated production track): held-out no-token rows retrained on with label 0.
   const negIdx = bdIdx.filter((i) => cohortLabels[i] === 0);
@@ -2285,10 +2561,9 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const shifts: number[] = [];
   const rhos: number[] = [];
   repFoldsList.forEach((folds, k) => {
-    const inFull = evalCohortOof(cohortSet, folds, asOf, cfgV3, true);
-    const inCore = evalCohortOof(cohortSet, folds, asOf, cfgNoSibEns, true);
-    const zIn = blendLogit(gateCohortOof(inFull, inCore, sibMasksR[k]!, COHORT_GATE_SIB_WEIGHT), wBlend);
-    const zOut = blendLogit(gatedR[k]!, wBlend);
+    const inPair = evalCohortPairOof(cohortSet, folds, asOf, cfgNoSibEns, cfgV3, true);
+    const zIn = blendLogit(gateCohortOof(inPair.full, inPair.core, sibMasksR[k]!, COHORT_GATE_SIB_WEIGHT), wL, wG, wK);
+    const zOut = blendLogit(gatedR[k]!, wL, wG, wK);
     inAuc.push(computeRocAuc(zIn, cohortLabels));
     outAuc.push(computeRocAuc(zOut, cohortLabels));
     shifts.push(negIdx.reduce((sum, i) => sum + sigmoid(zIn[i]!) - sigmoid(zOut[i]!), 0) / negIdx.length);
@@ -2308,8 +2583,10 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const coreMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgNoSibEns, metaAll, 777, fullStats, fullInner);
   const fullW = fullMembers.weights;
   const fullGbdtModels = fullMembers.gbdt ?? [];
+  const fullKrrModel = fullMembers.krr;
   const coreW = coreMembers.weights;
   const coreGbdtModels = coreMembers.gbdt ?? [];
+  const coreKrrModel = coreMembers.krr;
   const crossfitLogit = crossFitCohortLogits(cohortSet, asOf, cfgV3, cfgNoSibEns, COHORT_GATE_SIB_WEIGHT);
   const fullTrainSlugs = new Set(cohortSet.map((p) => p.slug));
 
@@ -2436,35 +2713,27 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     },
     {
       target: 'cohort',
-      feature: 'Whole-snapshot suite size, label-free (core track)',
+      feature: 'Dynamic own-chain flag, chain ecosystem size & <6m regime (4 label-free)',
       decision: 'UPGRADE',
-      cv4_metric: `Core 5x4F ${coreOldR.meanAuc.toFixed(3)} -> ${coreV4R.meanAuc.toFixed(3)}`,
-      loocv_or_brier: `Core Root-Grp ${coreOldG.meanAuc.toFixed(3)} -> ${coreV4G.meanAuc.toFixed(3)}`,
-      rationale: 'Counting suite size across the full snapshot uses no token labels and fixes train/test suite shrinkage.',
+      cv4_metric: `Core 5x4F ${corePrevR.meanAuc.toFixed(3)} -> ${coreEco2R.meanAuc.toFixed(3)} (Bd ${coreEco2R.meanBd.toFixed(3)})`,
+      loocv_or_brier: `Core Root-Grp ${corePrevG.meanAuc.toFixed(3)} -> ${coreEco2G.meanAuc.toFixed(3)} (Brier ${coreEco2R.meanBrier.toFixed(4)})`,
+      rationale: 'Fold-computed chain ecosystem sizes, dynamic own-chain flag, and <6m cohort indicator separate niche-chain & early protocols cleanly.',
     },
     {
       target: 'cohort',
-      feature: 'Parent-suite lineage maturity/scale + entity/receipt naming flags (7 label-free)',
+      feature: '3-family ensemble: 55% LogReg + 20% Newton-GBDT + 25% Exact RBF Kernel Ridge',
       decision: 'UPGRADE',
-      cv4_metric: `Core 5x4F ${coreV4R.meanAuc.toFixed(3)} -> ${repNoSibEns.meanAuc.toFixed(3)} (Bd ${repNoSibEns.meanBd.toFixed(3)})`,
-      loocv_or_brier: `Core Root-Grp ${coreV4G.meanAuc.toFixed(3)} -> ${grpNoSibEns.meanAuc.toFixed(3)} (Bd ${grpNoSibEns.meanBd.toFixed(3)})`,
-      rationale: 'Label-free suite maturity/TVL and service-entity/receipt naming flags lift both stratified and unseen-suite AUC.',
+      cv4_metric: `Core 5x4F ${coreEco2R.meanAuc.toFixed(3)} -> ${repNoSibEns.meanAuc.toFixed(3)} (KRR solo ${coreKrrR.meanAuc.toFixed(3)})`,
+      loocv_or_brier: `Core Root-Grp ${coreEco2G.meanAuc.toFixed(3)} -> ${grpNoSibEns.meanAuc.toFixed(3)} (Brier ${repNoSibEns.meanBrier.toFixed(4)})`,
+      rationale: 'Exact Cholesky RBF Kernel Ridge captures smooth nonlinear feature interactions, lifting both stratified and unseen-suite AUC & Brier.',
     },
     {
       target: 'cohort',
-      feature: 'Compact 2-feature sibling encoding + 75/25 LogReg/Newton-GBDT blend',
-      decision: 'UPGRADE',
-      cv4_metric: `5x4F ${repGrpL2.meanAuc.toFixed(3)} -> ${repSibLin.meanAuc.toFixed(3)} -> ${repFinal.meanAuc.toFixed(3)}`,
-      loocv_or_brier: `Root-Grp ${grpSibLin.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)} (Brier ${repFinal.meanBrier.toFixed(4)})`,
-      rationale: 'Inner 5-fold OOF sibling encoding prevents within-suite leakage; 3-bag depth-2 Newton GBDT adds nonlinear lift.',
-    },
-    {
-      target: 'cohort',
-      feature: 'Gated two-model blend (core when 0 train siblings, full when >=1)',
+      feature: 'Compact 2-feature sibling encoding + gated two-model blend (core if 0 train siblings)',
       decision: 'UPGRADE',
       cv4_metric: `5x4F ${repUngated.meanAuc.toFixed(3)} -> ${repFinal.meanAuc.toFixed(3)} (Bd ${repFinal.meanBd.toFixed(3)})`,
-      loocv_or_brier: `Root-Grp ${grpUngated.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)} (Bd ${grpFinal.meanBd.toFixed(3)})`,
-      rationale: 'Routes unseen suites and singletons to the label-free core model while keeping sibling signal when observed.',
+      loocv_or_brier: `Root-Grp ${grpUngated.meanAuc.toFixed(3)} -> ${grpFinal.meanAuc.toFixed(3)} (Brier ${repFinal.meanBrier.toFixed(4)})`,
+      rationale: 'Inner 5-fold OOF sibling encoding prevents leakage while the sibling gate routes unseen suites to the label-free core model.',
     },
     {
       target: 'cohort',
@@ -2476,11 +2745,11 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
     },
     {
       target: 'cohort',
-      feature: 'Rejected alternatives (wrapper slopes, chain-simplex/beta, pairwise ranker, target-leak fields)',
+      feature: 'Rejected alternatives (Platt/isotonic cal, kNN/NB, wrapper slopes, pairwise ranker, hier-EB val)',
       decision: 'DROP',
-      cv4_metric: 'No net lift on repeated 5x4F CV',
-      loocv_or_brier: 'Failed unseen-suite CV or LOOCV',
-      rationale: 'Wrapper slope terms, chain-flow features, pairwise ranking, orthogonal residuals, and suite-TVL peer scaling were rejected on held-out CV; gecko_id/symbol excluded as target leaks.',
+      cv4_metric: 'Failed paired CV / Brier / nested-CV gates',
+      loocv_or_brier: 'No net lift on unseen-suite or LOOCV',
+      rationale: 'Platt/isotonic calibration, kNN/NB, wrapper slopes, chain-flow, pairwise ranking, and hierarchical-EB valuation failed strict held-out gates; gecko_id/symbol excluded as target leaks.',
     },
   ];
 
@@ -2507,10 +2776,14 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       stats: fullStats,
       weights: fullW.map((v) => roundTo(v, 6)),
       gbdt_models: fullGbdtModels,
+      krr_model: fullKrrModel,
       core_weights: coreW.map((v) => roundTo(v, 6)),
       core_gbdt_models: coreGbdtModels,
+      core_krr_model: coreKrrModel,
       gate_sib_weight: COHORT_GATE_SIB_WEIGHT,
       logreg_weight: knobs.cohort_logreg_weight,
+      gbdt_weight: knobs.cohort_gbdt_weight,
+      krr_weight: knobs.cohort_krr_weight,
       train_slugs: fullTrainSlugs,
       crossfit_logit: crossfitLogit,
     },
@@ -2535,6 +2808,10 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       cohort_cv4_auc: roundTo(cohFinal.auc, 3),
       cohort_cv4_brier: roundTo(cohFinal.brier, 4),
       cohort_cv4_ece: roundTo(cohortCv4Ece, 4),
+      cohort_cv4_p100_pct: roundTo(cohortCv4P100, 1),
+      cohort_cv4_d10_pct: roundTo(cohortCv4D10, 1),
+      cohort_cv4_d10_lift: roundTo(cohortCv4D10Lift, 2),
+      cohort_cv4_d1_pct: roundTo(cohortCv4D1, 1),
       cohort_base_brier: roundTo(cohortBaseBrier, 4),
       cohort_brier_skill_pct: roundTo((1 - cohFinal.brier / cohortBaseBrier) * 100, 1),
       cohort_core_cv4_brier: roundTo(coreBBrier, 4),
@@ -2553,8 +2830,10 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       cohort_core_group5x4_auc: roundTo(grpNoSibEns.meanAuc, 3),
       cohort_core_logit_rep5x4_auc: roundTo(coreLogitR.meanAuc, 3),
       cohort_core_gbdt_rep5x4_auc: roundTo(coreGbdtR.meanAuc, 3),
+      cohort_core_krr_rep5x4_auc: roundTo(coreKrrR.meanAuc, 3),
       cohort_core_logit_group5x4_auc: roundTo(coreLogitG.meanAuc, 3),
       cohort_core_gbdt_group5x4_auc: roundTo(coreGbdtG.meanAuc, 3),
+      cohort_core_krr_group5x4_auc: roundTo(coreKrrG.meanAuc, 3),
       cohort_bd_cv4_auc: roundTo(fullBBd, 3),
       cohort_bd_rep5x4_auc: roundTo(repFinal.meanBd, 3),
       cohort_bd_group5x4_auc: roundTo(grpFinal.meanBd, 3),
@@ -3435,9 +3714,9 @@ export function buildRadarDataset(
 
   const copy: DashboardCopy = {
     methodology_summary:
-      `Fitted on every run from the snapshot's own figures (zero hardcoded names): Joint Huber-IRLS (delta=${knobs.huber_delta}) estimates scale elasticity beta=${fitted.beta.toFixed(4)} +/- ${fitted.beta_se.toFixed(4)} (90% boot CI ${fitted.beta_ci90[0].toFixed(2)}-${fitted.beta_ci90[1].toFixed(2)}) and Empirical-Bayes category multiples (k=${knobs.shrinkage_prior}, market anchor ${fitted.global_mult_at_ref.toFixed(3)}x +/- ${fitted.global_mult_se.toFixed(3)}x at ${refTvlLbl} median TVL, market fallback when <${knobs.min_category_peers} peers). Single-token P10-P90 bands use LOOCV conformal-leverage quantiles (blind 4F empirical coverage ${v.p10_p90_cv_coverage_pct.toFixed(1)}%), shown alongside tighter ${fitted.boot_replicates}-replicate peer-bootstrap 90% curve CIs and rank ranges. Cohort token share uses a cross-fitted (K=${v.crossfit_folds} x ${v.crossfit_partitions}) 75/25 Grouped-L2 LogReg + 3-bag Newton GBDT ensemble with a two-model sibling gate: core model (no sibling labels) achieves 5x4F AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)}, unseen-suite root-grouped ${v.cohort_core_group5x4_auc.toFixed(3)}, and board-only ${v.cohort_core_bd_rep5x4_auc.toFixed(3)}; gated full reaches ${v.cohort_rep5x4_auc.toFixed(3)} (${sibPct}% of board rows share a root slug with another product).`,
+      `Fitted on every run from the snapshot's own figures (zero hardcoded names): Joint Huber-IRLS (delta=${knobs.huber_delta}) estimates scale elasticity beta=${fitted.beta.toFixed(4)} +/- ${fitted.beta_se.toFixed(4)} (90% boot CI ${fitted.beta_ci90[0].toFixed(2)}-${fitted.beta_ci90[1].toFixed(2)}) and Empirical-Bayes category multiples (k=${knobs.shrinkage_prior}, market anchor ${fitted.global_mult_at_ref.toFixed(3)}x +/- ${fitted.global_mult_se.toFixed(3)}x at ${refTvlLbl} median TVL, market fallback when <${knobs.min_category_peers} peers). Single-token P10-P90 bands use LOOCV conformal-leverage quantiles (blind 4F empirical coverage ${v.p10_p90_cv_coverage_pct.toFixed(1)}%), shown alongside tighter ${fitted.boot_replicates}-replicate peer-bootstrap 90% curve CIs and rank ranges. Cohort token share uses a cross-fitted (K=${v.crossfit_folds} x ${v.crossfit_partitions}) 3-family 55/20/25 Grouped-L2 LogReg + 3-bag Newton GBDT + Exact RBF Kernel Ridge ensemble with a two-model sibling gate: core model (no sibling labels) achieves 5x4F AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)}, unseen-suite root-grouped ${v.cohort_core_group5x4_auc.toFixed(3)}, and board-only ${v.cohort_core_bd_rep5x4_auc.toFixed(3)}; gated full reaches ${v.cohort_rep5x4_auc.toFixed(3)} (${sibPct}% of board rows share a root slug with another product).`,
     cohort_summary:
-      `Evaluated across all ${v.cohort_count} non-CEX protocols on three held-out splits: 4F Brier ${v.cohort_cv4_brier.toFixed(4)} (+${v.cohort_brier_skill_pct}% skill vs ${v.cohort_base_brier.toFixed(4)} base, 10-decile ECE ${v.cohort_cv4_ece.toFixed(4)}) and 5x4F Brier ${v.cohort_rep5x4_brier.toFixed(4)} (+${v.cohort_rep5x4_brier_skill_pct}% skill); 5x4F stratified AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)} (core, no sibling labels; LogReg ${v.cohort_core_logit_rep5x4_auc.toFixed(3)}, GBDT ${v.cohort_core_gbdt_rep5x4_auc.toFixed(3)}) and ${v.cohort_rep5x4_auc.toFixed(3)} +/- ${v.cohort_rep5x4_auc_std.toFixed(3)} (gated full); unseen-suite root-grouped AUC ${v.cohort_core_group5x4_auc.toFixed(3)} (vs ungated ${v.cohort_ungated_group5x4_auc.toFixed(3)}); board-only AUC ${v.cohort_core_bd_rep5x4_auc.toFixed(3)} core / ${v.cohort_bd_rep5x4_auc.toFixed(3)} full. Historical cohort rate, never a launch forecast.`,
+      `Evaluated across all ${v.cohort_count} non-CEX protocols on three held-out splits: 4F Brier ${v.cohort_cv4_brier.toFixed(4)} (+${v.cohort_brier_skill_pct}% skill vs ${v.cohort_base_brier.toFixed(4)} base, 10-decile ECE ${v.cohort_cv4_ece.toFixed(4)}, P@100 ${v.cohort_cv4_p100_pct.toFixed(0)}%, D10 ${v.cohort_cv4_d10_pct.toFixed(1)}% [${v.cohort_cv4_d10_lift.toFixed(2)}x lift] vs D1 ${v.cohort_cv4_d1_pct.toFixed(1)}%) and 5x4F Brier ${v.cohort_rep5x4_brier.toFixed(4)} (+${v.cohort_rep5x4_brier_skill_pct}% skill); 5x4F stratified AUC ${v.cohort_nosib_rep5x4_auc.toFixed(3)} (core, no sibling labels; LogReg ${v.cohort_core_logit_rep5x4_auc.toFixed(3)}, GBDT ${v.cohort_core_gbdt_rep5x4_auc.toFixed(3)}, RBF-KRR ${v.cohort_core_krr_rep5x4_auc.toFixed(3)}) and ${v.cohort_rep5x4_auc.toFixed(3)} +/- ${v.cohort_rep5x4_auc_std.toFixed(3)} (gated full); unseen-suite root-grouped AUC ${v.cohort_core_group5x4_auc.toFixed(3)} (vs ungated ${v.cohort_ungated_group5x4_auc.toFixed(3)}); board-only AUC ${v.cohort_core_bd_rep5x4_auc.toFixed(3)} core / ${v.cohort_bd_rep5x4_auc.toFixed(3)} full. Historical cohort rate, never a launch forecast.`,
     limits_short:
       `Honest limits: cross-sectional snapshot (no historical walk-forward); LOOCV miss ~${typMiss}x (${v.loocv_within_3x_count}/${v.peer_count} <=3x, rho ${v.loocv_spearman_rho.toFixed(2)}); ${fallbackCount}/${board.length} (${fallbackPct}%) use market-wide multiple (<${knobs.min_category_peers} peers); P10-P90 ~100x; "records no token" != has no token.`,
     limits_items: [
