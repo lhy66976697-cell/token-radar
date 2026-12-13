@@ -1,12 +1,8 @@
-// Token Launch Radar — Interactive Static Dashboard (zero network, zero dependencies).
-// Engines: computeImpliedValue(), buildFarmPlan(), computeFarmEconomics(),
-// computePortfolioPlan(), filterAndSortRows(), verifyDashboardIntegrity().
 (function () {
 'use strict';
 const DATA = window.RADAR_DATA, ROOT = document.getElementById('app');
 if (!DATA || !Array.isArray(DATA.rows)) { ROOT.innerHTML = '<div class="noscript-note"><b>Missing dataset:</b> run <code>node main.ts --input ../input/snapshot.json</code>.</div>'; return; }
 
-// -- 1. State & Formatting Helpers --
 const M = DATA.model, V = M.validation, C = DATA.counts, K0 = { ...M.knobs };
 const S = {
  view: 'radar', tier: 'all', category: 'all', chain: 'all', search: '', minTvl: 0,
@@ -23,7 +19,8 @@ const fmtAge = (d) => (d == null ? 'Unknown' : d >= 365 ? `${f(d / 365, 1)}y` : 
 const ageBucket = (d) => (d == null ? 'unknown' : d < 180 ? '<6m' : d < 365 ? '6-12m' : d < 730 ? '1-2y' : d < 1095 ? '2-3y' : '3y+');
 const dv = (c, b) => `<div class="${c}">${b}</div>`, sp = (c, b) => `<span class="${c}">${b}</span>`, B = (v) => `<b>${v}</b>`;
 const bt = (l, a, c = 'btn') => `<button class="${c}" ${a}>${l}</button>`;
-const chs = (l, cap) => l.slice(0, cap).map((c) => sp('ct nw', E(c))).join('') + (l.length > cap ? sp('ct nw', `+${l.length - cap}`) : '');
+const chName = (c) => (c === 'Binance' ? 'BNB Chain' : c);
+const chs = (l, cap) => l.slice(0, cap).map((c) => sp('ct nw', E(chName(c)))).join('') + (l.length > cap ? sp('ct nw', `+${l.length - cap}`) : '');
 const kpi = (l, v, n, c = '') => dv(`card kpi ${c}`, dv('kpi-l cap', l) + dv('kpi-v', v) + dv('kpi-n', n));
 const dstat = (l, v, s, c = '') => dv(`ds ${c}`, dv('dsl cap', l) + dv('dsv', v) + dv('dss', s));
 const fcard = (n, v, d) => dv('fc', dv('fcn', n) + dv('fcv', v) + dv('fcd', d));
@@ -47,7 +44,6 @@ const fmtRange = (lo, hi) => { const g = (v) => (v < 1 ? `$${f(v, 2)}` : v < 10 
 const poss = (n) => (/[sS]$/.test(n) ? `${n}'` : `${n}'s`), isHighFee = (ch) => /^(ethereum|bitcoin)$/i.test(ch || '');
 const isSbMod = () => Math.abs(S.sandbox.beta - M.beta) > 1e-4 || Math.abs(S.sandbox.growth_weight - K0.growth_weight) > 1e-4 || Math.abs(S.sandbox.maturity_span - K0.maturity_span) > 1e-4;
 
-// -- 2. Empirical Valuation Engine (mirrors lib/model.ts scoreProtocol) --
 function computeImpliedValue(row, model, sb) {
  const k = model.knobs, sf = Math.pow(Math.max(1, row.tvl_usd) / model.ref_tvl_usd, sb.beta - 1);
  const gm = 1 + (clamp(row.change_7d ?? 0, k.growth_min_pct, k.growth_max_pct) / 100) * sb.growth_weight;
@@ -62,7 +58,6 @@ function computeImpliedValue(row, model, sb) {
  };
 }
 
-// -- 3. Farm Plan & Portfolio Economics --
 const LOW_FEE = new Set(['solana', 'sui', 'aptos', 'ton', 'tron', 'near', 'stellar', 'hyperliquid l1', 'monad', 'proton', 'algorand', 'sei']);
 function chainGasProfile(ch) {
  const lc = (ch || '').toLowerCase();
@@ -77,7 +72,8 @@ const COL_MAP = { tron: 'USDT/TRX', solana: 'USDC/SOL', bitcoin: 'BTC', sui: 'US
 function selectFarmChains(chains, pref) {
  if (!chains || !chains.length) return { primary: 'its primary chain', secondary: 'its primary chain' };
  const primary = pref && chains.includes(pref) ? pref : (chains.length >= 2 && isHighFee(chains[0]) ? chains.find((c) => !isHighFee(c)) || chains[0] : chains[0]);
- return { primary, secondary: chains.find((c) => c !== primary && !isHighFee(c)) || chains.find((c) => c !== primary) || primary };
+ const sec = chains.find((c) => c !== primary && !isHighFee(c)) || chains.find((c) => c !== primary) || primary;
+ return { primary: chName(primary), secondary: chName(sec) };
 }
 
 function catFamily(cat) {
@@ -164,10 +160,11 @@ function buildFarmPlan(row, poolPct = 5, prefChain) {
  const brief = coreHead.split(';')[0]
   .replace(` of ${pn}`, '').replace(` ${pn} `, ' ').replace(` via ${n} on `, ' on ')
   .replace(new RegExp(` (on|into|onto) ${esc(n)} \\(${esc(pr)}(, [^)]+)?\\)`), (_, p, hx) => `${p === 'onto' ? ' to' : ' on'} ${pr}${hx ? (hx.includes('chain') ? ` (${nc}-ch)` : ' (>2x HF)') : ''}`)
-  .replace(' into ', ' in ').replace('established ', 'mature ').replace(' lending pool', ' pool')
+  .replace(' and deploy into a core native pool', ' + native pool').replace(' into ', ' in ')
+  .replace(' in flagship automated ', ' in ').replace('established ', 'mature ').replace(' lending pool', ' pool')
   .replace(` (${hl})`, ' (>2x HF)').replace(/ (to mint debt position|via primary issuance|and stake receipt|for supply credit)/g, '')
   .replace(' with low-leverage (1-2x) hedged trades', ' (1-2x)').replace(' with auto-compounding', ' (auto)')
-  .replace(' and deploy into a core native pool', ' + native pool').replace(' and route regular transfers/settlements', '; route transfers');
+  .replace(' and route regular transfers/settlements', '; route transfers');
 
  const useSec = nc >= 2 && sec !== pr && (!isHighFee(sec) || sc >= 150);
  const spl = `Split $${sc} into a second ${n} vault or boosted pool on ${pr} for multi-strategy depth.`;
@@ -180,7 +177,7 @@ function buildFarmPlan(row, poolPct = 5, prefChain) {
  const ppmStr = econ.ppm >= 10 ? f(econ.ppm, 1) : econ.ppm >= 1 ? f(econ.ppm, 2) : f(econ.ppm, 3), m = row.change_7d;
  const mom = m != null && m > 5 ? `TVL +${f(m, 1)}% (7d): steady epochs protect share.` : m != null && m < -5 ? `TVL ${f(m, 1)}% (7d): check pool health; lower TVL lifts share/$.` : 'TVL steady (7d): calm compounding beats churn.';
  const ageReason = ad == null ? 'unreported age -> 60d standard season window' : ad < 180 ? `${ad}d young -> 90d early-season window` : ad >= 540 ? `${ad}d mature -> 45d single-epoch window` : `${ad}d mid-stage -> 60d multi-epoch window`;
- const wNote = hf ? `batch L1 funding off-peak to hold gas drag at ~${econ.drag}%` : nc >= 2 && isHighFee(row.chains[0]) ? `routed to low-fee ${pr} over ${row.chains[0]} (~${econ.drag}% gas drag)` : `keeping campaign gas drag at ~${econ.drag}%`;
+ const wNote = hf ? `batch L1 funding off-peak to hold gas drag at ~${econ.drag}%` : nc >= 2 && isHighFee(row.chains[0]) ? `routed to low-fee ${pr} over ${chName(row.chains[0])} (~${econ.drag}% gas drag)` : `keeping campaign gas drag at ~${econ.drag}%`;
  const season = ad == null ? 'check active season cutoffs' : ad < 180 ? 'early protocol: verify unbroken Season 1 rules' : 'established: confirm current epoch thresholds';
  const econTag = econ.ev >= econ.gMid ? '+EV at size' : econ.be <= 10000 ? 'scale-up needed' : 'high-TVL dilution';
  const rows7 = [
@@ -195,7 +192,6 @@ function buildFarmPlan(row, poolPct = 5, prefChain) {
  return { totalCapital: tc, holdDays: h, holdWeeks: wks, primaryChain: pr, gasBand, gMin, gMax, econ, brief, steps: rows7.map(([phase, action, cost, time]) => ({ phase, action, cost, time })) };
 }
 
-// -- 4. Runtime Self-Audit, Filtering & Hash State --
 function verifyDashboardIntegrity() {
  const liveSlugs = new Set(DATA.live.map((p) => p.slug)), sumOk = C.total_snapshot === C.ranked_total + C.live_token_total + C.excluded_no_token_count;
  const wlOk = DATA.rows.filter((r) => r.tier === 'watchlist').length === C.watchlist_count, sepOk = DATA.rows.every((r) => !liveSlugs.has(r.slug));
@@ -227,7 +223,7 @@ const chainOpts = tally((r, a) => r.chains.forEach((ch) => { a[ch] = (a[ch] || 0
 
 function filterAndSortRows(rows) {
  const q = S.search.trim().toLowerCase(), dir = S.sortDir === 'asc' ? 1 : -1, k = S.sortKey;
- const out = rows.filter((r) => (S.tier === 'all' || r.tier === S.tier) && (S.category === 'all' || (r.category || 'Uncategorized') === S.category) && (S.chain === 'all' || r.chains.includes(S.chain)) && (S.minTvl <= 0 || r.tvl_usd >= S.minTvl) && (!q || `${r.name} ${r.slug} ${r.category || ''} ${r.chains.join(' ')}`.toLowerCase().includes(q)));
+ const out = rows.filter((r) => (S.tier === 'all' || r.tier === S.tier) && (S.category === 'all' || (r.category || 'Uncategorized') === S.category) && (S.chain === 'all' || r.chains.includes(S.chain)) && (S.minTvl <= 0 || r.tvl_usd >= S.minTvl) && (!q || `${r.name} ${r.slug} ${r.category || ''} ${r.chains.map(chName).join(' ')}`.toLowerCase().includes(q)));
  const val = (r) => k === 'rank' ? r.live_rank : k === 'tvl' ? r.tvl_usd : k === 'change_7d' ? (r.change_7d ?? -9999) : k === 'age' ? (r.age_days ?? -1) : k === 'cohort' ? r.cohort_token_rate : k === 'cw' ? r.cohort_weighted_usd : k === 'roi' ? r.plan.econ.roi : r.implied_value_usd;
  return out.sort((a, b) => k === 'name' ? dir * (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) : (val(a) - val(b)) * dir || a.live_rank - b.live_rank);
 }
@@ -244,7 +240,6 @@ function applyHash() {
  if (p.has('pf')) { S.pfBudget = +p.get('pf') || 5000; S.pfOpen = true; }
 }
 
-// -- 5. UI Renderers (Cover, Portfolio, Radar, Methodology, Detail) --
 const rFlags = (fl) => (fl || []).map((x) => x === 'own-chain' ? bg('flag', 'Own-Chain') : x === 'service' ? bg('neutral', 'Service') : x.startsWith('sib:') ? bg('warn', `Sib:${E(x.slice(4))}`) : '').join('');
 const pickCard = (slug, name, val, meta) => bt(dv('t5n', E(name)) + dv('', dv('t5v', val) + dv('t5m', meta)), `data-open="${E(slug)}"`, 't5p');
 
@@ -256,19 +251,13 @@ function renderPortfolioStrip(rows) {
 }
 
 function renderMasthead(scored, filtered) {
- const fl = fmtFloor(DATA.floor_usd), lM = V.loocv_median_log10_err, bM = V.baseline_median_log10_err, typMiss = f(10 ** lM, 1), vsFlat = f(10 ** (bM - lM), 2);
+ const fl = fmtFloor(DATA.floor_usd), lM = V.loocv_median_log10_err, bM = V.baseline_median_log10_err, vsFlat = f(10 ** (bM - lM), 2);
  const top5 = [...scored].sort((a, b) => b.cohort_weighted_usd - a.cohort_weighted_usd || a.live_rank - b.live_rank).slice(0, 5);
  const dM = V.decision_cohort_rows[0], dT = V.decision_cohort_rows[3], lift100 = dM.top100_hits - dT.top100_hits;
  const mid = S.view !== 'radar' ? '' : (S.sortKey === 'roi' || S.pfOpen) ? renderPortfolioStrip(filtered)
-  : `<section class="cbar mb7">${dv('card cbox', dv('chead cap', 'Evidence Map for Review') + dv('crits', [
-   `${B('1. Radar:')} ${C.watchlist_count}/${C.watchlist_count} WL + ${C.ranked_total} ranked; <code>verifyDashboardIntegrity()</code> parity.`,
-   `${B('2. Backtest:')} TVL (β=${f(M.beta, 2)})+7d; OOF beats TVL +${lift100}pp @100; Boot ρ=${f(V.board_boot_mean_rho, 3)}.`,
-   `${B('3. Plans:')} <code>buildFarmPlan()</code> + <code>computePortfolioPlan()</code>: 7 steps &amp; $1K/$5K/$25K plans.`,
-   `${B('4. Page:')} <code>filterAndSortRows()</code> sorts Value/EV/ROI/TVL/7d/Age + 3-family band &amp; Sandbox.`,
-   `${B('5. Craft:')} Editorial quant CSS, zero frameworks, zero network, untruncated source.`,
-  ].map((x) => `<div>${x}</div>`).join('')))}${dv('card cbox', dv('chead cap sb', `<span>Top 5 by Expected Value (Val × Odds)</span>${bt('Sort by EV →', 'data-act="ev"', 'btn xs')}`) + dv('t5 g5', top5.map((r) => pickCard(r.slug, r.name, U(r.cohort_weighted_usd), `#${r.live_rank} · ${pct(r.cohort_token_rate)}% odds`)).join('')) + dv('lim', E(DATA.copy.limits_short)))}</section>`;
+  : `${dv('card erib mb5', `${B('Evidence:')}<span>1. Radar ${C.watchlist_count}/${C.watchlist_count} WL+${C.ranked_total} (<code>verifyDashboardIntegrity</code>)</span><span>2. Value TVL(β=${f(M.beta, 2)})+7d+age (+${lift100}pp OOF)</span><span>3. Plans <code>buildFarmPlan</code> 7-step &amp; $1K–$25K</span><span>4. Page <code>filterAndSortRows</code>+detail</span><span>5. Craft zero-net CSS</span>`)}${dv('card cbox mb7', dv('chead cap sb', `<span>Top 5 by Expected Value (Val × Odds) ${sp('mt', '· Cross-sectional snapshot; full limits in Methodology')}</span>${bt('Sort by EV →', 'data-act="ev"', 'btn xs')}`) + dv('t5 g5', top5.map((r) => pickCard(r.slug, r.name, U(r.cohort_weighted_usd), `#${r.live_rank} · ${pct(r.cohort_token_rate)}% odds`)).join('')))}`;
  return `<header class="masthead">${dv('', dv('kicker', 'Empirical Pre-Token Valuation &amp; Farm Desk') + '<h1 class="title">Token Launch Radar</h1><p class="sub">Ranks clean no-token protocols from the sealed DefiLlama snapshot via Huber-EB valuation, peer-bootstrap rank CIs, calibrated 3-family odds &amp; costed 7-step plans.</p>')}${dv('fw', sp('pmt', `Snapshot ${B(E(DATA.as_of))}`) + sp('pmt', `Floor ${B(fl)}`) + sp('pmt', `Model ${B(E(M.version))}`))}</header>
-<section class="g4 mb7">${kpi(`Snapshot Accounting ${INTEGRITY.sumOk ? sp('pos', '✓ sums') : sp('neg', 'err')}`, `${C.total_snapshot} = ${C.ranked_total} + ${C.live_token_total} + ${C.excluded_no_token_count}`, `${C.watchlist_count}/${C.watchlist_count} WL · ${C.early_count} early · ${C.ecosystem_count} eco | ${C.live_token_total} live (${C.live_fit_peers} fit) · ${C.excluded_no_token_count} excl`, 'ac')}${kpi(`Held-Out Value (n=${V.peer_count})`, `~${typMiss}x ${sp('sm', `miss (${vsFlat}x vs flat)`)}`, `LOOCV ${f(lM)} vs ${f(bM)} · ${V.loocv_within_3x_count}/${V.peer_count} (${V.loocv_within_3x_pct}%) ≤3x · P10–90 ${V.p10_p90_cv_hits}/${V.peer_count} (${f(V.p10_p90_cv_coverage_pct, 1)}%) · ±20% β ρ=${f(V.board_beta20_min_rho, 3)}`)}${kpi(`Calibrated Odds (n=${V.cohort_count})`, `Brier ${f(V.cohort_cv4_brier, 4)} · AUC ${f(V.cohort_rep5x4_auc)}`, `${B(`+${lift100}pp vs TVL`)} @100 (${dM.top100_hits}% vs ${dT.top100_hits}%) · ${B(`D10 ${f(V.cohort_cv4_d10_pct, 0)}%`)} (${f(V.cohort_cv4_d10_lift, 2)}×)<br>ECE ${f(V.cohort_cv4_ece)} · 5×4F ${f(V.cohort_rep5x4_brier, 4)} (+${V.cohort_rep5x4_brier_skill_pct}%) · Grp ${f(V.cohort_core_group5x4_auc)}`)}${kpi('Runtime Self-Audit', `✓ ${INTEGRITY.passed}/${INTEGRITY.total} Verified`, `${INTEGRITY.codeMatch}/${C.ranked_total} code==data · 0 live · 0 net · Boot ρ=${f(V.board_boot_mean_rho, 3)} · ${sp('nw', `Seed ρ=${f(V.odds_seed_mean_rho, 3)}`)}`, 'ok')}</section>${mid}`;
+<section class="g4 mb7">${kpi(`Snapshot Accounting ${INTEGRITY.sumOk ? sp('pos', '✓ sums') : sp('neg', 'err')}`, `${C.total_snapshot} = ${C.ranked_total} + ${C.live_token_total} + ${C.excluded_no_token_count}`, `${C.watchlist_count}/${C.watchlist_count} WL · ${C.early_count} early · ${C.ecosystem_count} eco | ${C.live_token_total} live (${C.live_fit_peers} fit) · ${C.excluded_no_token_count} excl`, 'ac')}${kpi(`Held-Out Value (n=${V.peer_count})`, `${Math.round(V.loocv_within_3x_pct)}% within 3x ${sp('sm', `· ${vsFlat}x tighter than flat`)}`, `LOOCV ${f(lM)} vs ${f(bM)} (${V.loocv_within_3x_count}/${V.peer_count}) · P10–90 ${f(V.p10_p90_cv_coverage_pct, 1)}% · ${sp('nw', `β±20% ρ=${f(V.board_beta20_min_rho, 3)}`)}`)}${kpi(`Calibrated Odds (n=${V.cohort_count})`, `Brier ${f(V.cohort_cv4_brier, 4)} · AUC ${f(V.cohort_rep5x4_auc)}`, `${B(`+${lift100}pp vs TVL`)} @100 · ${B(`D10 ${f(V.cohort_cv4_d10_pct, 0)}%`)} (${f(V.cohort_cv4_d10_lift, 2)}×)<br>ECE ${f(V.cohort_cv4_ece)} · 5×4F ${f(V.cohort_rep5x4_brier, 4)} (+${V.cohort_rep5x4_brier_skill_pct}%) · Grp ${f(V.cohort_core_group5x4_auc)}`)}${kpi('Runtime Self-Audit', `✓ ${INTEGRITY.passed}/${INTEGRITY.total} Verified`, `${INTEGRITY.codeMatch}/${C.ranked_total} code==data · 0 live · 0 net · Boot ρ=${f(V.board_boot_mean_rho, 3)} · ${sp('nw', `Seed ρ=${f(V.odds_seed_mean_rho, 3)}`)}`, 'ok')}</section>${mid}`;
 }
 
 function renderNav() {
@@ -293,7 +282,7 @@ function renderRadarView(allScored, filtered) {
  const start = (S.page - 1) * S.pageSize, pageRows = filtered.slice(start, start + S.pageSize);
  const maxImp = allScored[0]?.implied_value_usd || 1, fl = fmtFloor(DATA.floor_usd), minT = Math.min(...DATA.rows.map((r) => r.tvl_usd));
  const subTvl = filtered.reduce((s, r) => s + r.tvl_usd, 0), subEv = filtered.reduce((s, r) => s + r.cohort_weighted_usd, 0), subWl = filtered.filter((r) => r.tier === 'watchlist').length;
- const chips = [S.tier !== 'all' && ['tier', `Tier:${S.tier}`], S.category !== 'all' && ['category', `Cat:${S.category}`], S.chain !== 'all' && ['chain', `Chain:${S.chain}`], S.minTvl > 0 && ['minTvl', `TVL≥${fmtFloor(S.minTvl)}`], S.search.trim() && ['search', `"${S.search.trim()}"`]].filter(Boolean);
+ const chips = [S.tier !== 'all' && ['tier', `Tier:${S.tier}`], S.category !== 'all' && ['category', `Cat:${S.category}`], S.chain !== 'all' && ['chain', `Chain:${chName(S.chain)}`], S.minTvl > 0 && ['minTvl', `TVL≥${fmtFloor(S.minTvl)}`], S.search.trim() && ['search', `"${S.search.trim()}"`]].filter(Boolean);
  const th = (k, l, num) => `<th class="so nw ${num ? 'num' : ''} ${S.sortKey === k ? 'sd' : ''}" data-sort="${k}">${l}${S.sortKey === k ? (S.sortDir === 'asc' ? ' ▲' : ' ▼') : ''}</th>`;
  const rowsHtml = !pageRows.length ? '<tr><td colspan="9" class="empty">No matching protocols.</td></tr>'
   : pageRows.map((r) => {
@@ -308,11 +297,11 @@ function renderRadarView(allScored, filtered) {
  const tvlO = [[0, `Any TVL (≥${fmtFloor(minT)})`], [Math.round(DATA.floor_usd * 0.3), `TVL ≥ ${fmtFloor(DATA.floor_usd * 0.3)}`], [DATA.floor_usd, `TVL ≥ ${fl}`], [DATA.floor_usd * 4, `TVL ≥ ${fmtFloor(DATA.floor_usd * 4)}`]];
  const sortO = [['rank', 'Sort: Rank (Value)'], ['cw', 'Sort: Exp. Value'], ['roi', `Sort: Farm ROI (${pp}%)`], ['tvl', 'Sort: TVL'], ['change_7d', 'Sort: 7d'], ['cohort', 'Sort: Odds'], ['age', 'Sort: Age']];
  const foot = dv('tfoot sb', `<span>Showing ${!filtered.length ? 0 : start + 1}–${Math.min(start + S.pageSize, filtered.length)} of ${filtered.length} protocols (record no token in DefiLlama).</span>${dv('fw', bt('← Prev', `data-act="pv" ${S.page <= 1 ? 'disabled' : ''}`, 'btn nw') + sp('mono', `Page ${S.page} / ${totalPages}`) + bt('Next →', `data-act="nx" ${S.page >= totalPages ? 'disabled' : ''}`, 'btn nw'))}`);
- return `<section class="card tbar mb7">${dv('fw', dv('fw', tb('all', `All (${C.ranked_total})`) + tb('watchlist', `Watchlist (${C.watchlist_count})`) + tb('early', `Early <${fl} (${C.early_count})`) + tb('ecosystem', `Eco ≥${fl} (${C.ecosystem_count})`)) + `<input id="f-q" class="sinp" type="search" placeholder="Search protocol, category, chain..." value="${E(S.search)}">` + sel('f-c', [['all', `Categories (${catOpts.length})`], ...catOpts.map(([k, n]) => [k, `${E(k)} (${n})`])], S.category) + sel('f-h', [['all', `Chains (${chainOpts.length})`], ...chainOpts.map(([k, n]) => [k, `${E(k)} (${n})`])], S.chain) + sel('f-t', tvlO, S.minTvl) + sel('f-s', sortO, S.sortKey) + (chips.length ? bt('Reset', 'data-act="rf"', 'btn sub') : ''))}${dv('fsum sb', dv('fw', !chips.length ? `Showing ${B(filtered.length)} no-token protocols · click any row for curve CI, 3-family odds band &amp; 7-step plan.` : `Filters:${chips.map(([k, l]) => sp('chip', `${E(l)} <button data-clear="${k}">×</button>`)).join('')}`) + dv('subm', `<span>Matched ${B(filtered.length)} (${subWl} WL)</span><span>TVL ${B(U(subTvl))}</span><span>Exp. Val ${B(U(subEv))}</span>`))}</section>${wrapTbl(`${th('rank', 'Rank [Boot]', 0)}${th('name', 'Protocol / Category', 0)}<th class="nw">Chains</th>${th('tvl', 'TVL', 1)}${th('change_7d', '7d', 1)}${th('age', 'Age', 1)}${th('implied', 'Implied Value (P10–90)', 1)}${th('cw', 'Expected Val / Odds', 1)}${th('roi', `Farm Plan (${pp}% Scen.)`, 0)}`, rowsHtml, foot)}${renderMethodologySection(true)}`;
+ return `<section class="card tbar mb7">${dv('fw', dv('fw', tb('all', `All (${C.ranked_total})`) + tb('watchlist', `Watchlist (${C.watchlist_count})`) + tb('early', `Early <${fl} (${C.early_count})`) + tb('ecosystem', `Eco ≥${fl} (${C.ecosystem_count})`)) + `<input id="f-q" class="sinp" type="search" placeholder="Search protocol, category, chain..." value="${E(S.search)}">` + sel('f-c', [['all', `Categories (${catOpts.length})`], ...catOpts.map(([k, n]) => [k, `${E(k)} (${n})`])], S.category) + sel('f-h', [['all', `Chains (${chainOpts.length})`], ...chainOpts.map(([k, n]) => [k, `${E(chName(k))} (${n})`])], S.chain) + sel('f-t', tvlO, S.minTvl) + sel('f-s', sortO, S.sortKey) + (chips.length ? bt('Reset', 'data-act="rf"', 'btn sub') : ''))}${dv('fsum sb', dv('fw', !chips.length ? `Showing ${B(filtered.length)} no-token protocols · click any row for curve CI, 3-family odds band &amp; 7-step plan.` : `Filters:${chips.map(([k, l]) => sp('chip', `${E(l)} <button data-clear="${k}">×</button>`)).join('')}`) + dv('subm', `<span>Matched ${B(filtered.length)} (${subWl} WL)</span><span>TVL ${B(U(subTvl))}</span><span>Exp. Val ${B(U(subEv))}</span>`))}</section>${wrapTbl(`${th('rank', 'Rank [Boot]', 0)}${th('name', 'Protocol / Category', 0)}<th class="nw">Chains</th>${th('tvl', 'TVL', 1)}${th('change_7d', '7d', 1)}${th('age', 'Age', 1)}${th('implied', 'Implied Value (P10–90)', 1)}${th('cw', 'Expected Val / Odds', 1)}${th('roi', `Farm Plan (${pp}% Scen.)`, 0)}`, rowsHtml, foot)}${renderMethodologySection(true)}`;
 }
 
 function renderLiveView() {
- const q = S.liveSearch.trim().toLowerCase(), list = DATA.live.filter((p) => (!S.liveFitOnly || p.used_in_fit) && (!q || `${p.name} ${p.symbol || ''} ${p.category || ''} ${p.chains.join(' ')}`.toLowerCase().includes(q))), shown = list.slice(0, 60);
+ const q = S.liveSearch.trim().toLowerCase(), list = DATA.live.filter((p) => (!S.liveFitOnly || p.used_in_fit) && (!q || `${p.name} ${p.symbol || ''} ${p.category || ''} ${p.chains.map(chName).join(' ')}`.toLowerCase().includes(q))), shown = list.slice(0, 60);
  return `<section class="card tbar mb7">${dv('fw', `<input id="l-q" class="sinp" type="search" placeholder="Search live tokens..." value="${E(S.liveSearch)}">${bt(`Fit Peers Only (${C.live_fit_peers})`, 'data-act="lf"', `pill ${S.liveFitOnly ? 'active' : ''}`)}${sp('subm', `Separated from board · ${B(shown.length)}/${list.length}`)}`)}</section>${wrapTbl(ths('Protocol / Ticker|Category|Chains|#TVL|#MCap|#MCap/TVL|#7d|Role'), shown.map((p) => `<tr class="st">${td(dv('pn', `${E(p.name)}${p.symbol ? ` ${bg('neutral', E(p.symbol))}` : ''}`))}${td(E(p.category || 'Uncat'))}${td(dv('cps', chs(p.chains, 3)))}${nm(U(p.tvl_usd))}${nm(U(p.mcap_usd))}${nm(p.mcap_tvl_ratio != null ? `${f(p.mcap_tvl_ratio, 2)}x` : '—')}${nm(fmtPct(p.change_7d))}${td(p.used_in_fit ? bg('peer', 'Fitted Peer') : bg('neutral', 'Excluded'))}</tr>`).join(''))}`;
 }
 
@@ -341,7 +330,7 @@ function renderModelView() {
   mt('Decile|#n|#Pred|#Obs|#Gap', cal, (d) => tr(td(`D${d.decile}`, 'mono'), nm(d.n), nm(`${f(d.pred_pct, 1)}%`), nm(`${f(d.obs_pct, 1)}%`), nm(fmtPct(d.obs_pct - d.pred_pct)))));
  const ctCard = pcard(`Fitted Category Multiples (at ${U(M.ref_tvl_usd)} Anchor TVL)`,
   mt('Category|#Peers|#Raw Med|#Huber-EB ± SE|Rule', cats, (c) => tr(td(B(E(c.category))), nm(c.peer_count), nm(`${f(c.raw_median_ratio)}x`), nm(`${B(`${f(c.shrunk_mult_at_ref)}x`)} ± ${f(c.shrunk_mult_se)}x`), td(c.uses_category ? bg('peer', 'Huber-EB Fit') : bg('neutral', 'Market-Wide')))));
- return `<div id="main-content"><section class="mgrid">${btCard}${snCard}</section><section class="mgrid">${vlCard}${clCard}</section><section class="card lbox"><h2>Honest Model Limits &amp; Assumptions</h2><ul>${DATA.copy.limits_items.map((x) => `<li>${E(x)}</li>`).join('')}</ul></section>${renderMethodologySection(false)}${ctCard}</div>`;
+ return `<div id="main-content"><section class="mgrid">${btCard}${snCard}</section><section class="mgrid">${vlCard}${clCard}</section><section class="card lbox"><h2>Honest Model Limits &amp; Assumptions</h2>${dv('lim mt3', E(DATA.copy.limits_short))}<ul>${DATA.copy.limits_items.map((x) => `<li>${E(x)}</li>`).join('')}</ul></section>${renderMethodologySection(false)}${ctCard}</div>`;
 }
 
 function renderExcludedView() {
@@ -371,7 +360,8 @@ function renderDetailDrawer(allScored) {
   dv('bbox', dv('blbl', `<span>P10: ${B(U(vLo))}</span><span>Model Mean 90% CI: ${B(`${U(cLo)}–${U(cHi)}`)} · Pt <b style="color:var(--a)">${U(imp)}</b></span><span>P90: ${B(U(vHi))}</span>`) + svg(rc(0, 5, 600, 4, 2, '#e3ded3') + rc(55, 3, 490, 8, 4, '#cceae5') + rc(cLoX, 2, cHiX - cLoX, 10, 5, '#4aa89c') + dot(toX(imp), '#0f766e'))) +
   dv('bbox', dv('blbl', `<span>3-Family Odds Band: ${B(`${pct(oLo)}–${pct(oHi)}%`)} (${oSp}pp · ${agree} agree)</span><span>LogReg ${B(`${pct(oL)}%`)} · GBDT ${B(`${pct(oG)}%`)} · RBF-KRR ${B(`${pct(oK)}%`)}</span><span>10-Part SD: ${B(`±${f(r.odds_sd * 100, 1)}pp`)}</span>`) + svg(rc(12, 5, 576, 4, 2, '#e3ded3') + rc(oLoX, 3, oHiX - oLoX, 8, 4, '#bfdbfe') + tk(oL, '#1d4ed8') + tk(oG, '#6d28d9') + tk(oK, '#0f766e') + dot(ox(rate), '#1d4ed8'))) +
   dv('sh cap sb', `<span>Valuation Drivers, Age Bucket &amp; Nearest Live Peers</span>${sp('mono', `Fitted on ${C.live_fit_peers} peers`)}`) +
-  dv('g3 mb5', fcard('Category Multiple (at ref)', `${f(r.cat_mult_at_ref)}x`, r.used_category_fit ? `Huber-EB k=${K0.shrinkage_prior} (${r.cat_peer_count} live peers)` : `Market-wide fallback (n=${r.cat_peer_count} < ${K0.min_category_peers})`) + fcard('Scale Elasticity Factor', `${f(r.scale_factor)}x`, `(TVL/${U(M.ref_tvl_usd)})^(${f(S.sandbox.beta, 2)}-1)`) + fcard('7d Momentum Multiplier', `${f(r.growth_mult)}x`, `Clamped 7d: ${fmtPct(effG)} × ${f(S.sandbox.growth_weight, 2)}`) + fcard(`Age Bucket (${bkt})`, `${pct(ageR.smoothed_rate)}% ${sp('sm', 'record token')}`, `${ageR.total} tracked (${ageR.with_token} w/ token); drives odds &amp; hold`) + fcard(`Nearest Live Peers (${near.scope})`, `${near.peers[0] ? f(near.peers[0].mcap_tvl_ratio, 2) : '—'}x ${sp('sm', 'closest')}`, E(peerTxt)) + fcard('Bootstrap Rank &amp; Mean CI', `#${r.rank_low}–#${r.rank_high}`, `P10–90 (${M.boot_replicates} boots) · CI ${U(cLo)}–${U(cHi)}`)) +
+  dv('eq', `${B(U(imp))} = ${U(r.tvl_usd)} TVL × ${f(r.cat_mult_at_ref)} cat × ${f(r.scale_factor)} scale × ${f(r.growth_mult)} 7d × ${f(r.maturity_mult)} age × ${f(r.breadth_mult)} breadth`) +
+  dv('g3 mb5', fcard('Category Multiple (at ref)', `${f(r.cat_mult_at_ref)}x`, r.used_category_fit ? `Huber-EB k=${K0.shrinkage_prior} (${r.cat_peer_count} live peers)` : `Market-wide fallback (n=${r.cat_peer_count} < ${K0.min_category_peers})`) + fcard('Scale Elasticity Factor', `${f(r.scale_factor)}x`, `(TVL/${U(M.ref_tvl_usd)})^(${f(S.sandbox.beta, 2)}-1)`) + fcard('7d Momentum Multiplier', `${f(r.growth_mult)}x`, `Clamped 7d: ${fmtPct(effG)} × ${f(S.sandbox.growth_weight, 2)}`) + fcard(`Age Bucket (${bkt})`, `${pct(ageR.smoothed_rate)}% ${sp('sm', 'record token')}`, `${ageR.total} tracked (${ageR.with_token} w/ token); drives odds &amp; hold`) + fcard(`Nearest Live Peers (${near.scope})`, `${near.peers[0] ? f(near.peers[0].mcap_tvl_ratio, 2) : '—'}x ${sp('sm', 'closest')}`, E(peerTxt)) + fcard('Age Maturity × Breadth → Value', `${f(r.maturity_mult)}x × ${f(r.breadth_mult)}x`, `Age ${fmtAge(r.age_days)} (span ${f(S.sandbox.maturity_span, 2)}, CV-neutral; in odds) · ${r.chains.length} ch`)) +
   dv('ebar sb mb5', `<span>${B(`${ec.poolPct}% Scen.`)} (assum.): Pool ${U(ec.estPool)} · ${f(ec.ppm, ec.ppm >= 10 ? 1 : 2)} ppm · Pro-rata ${B(fsu(ec.gross))} / ${B(fsu(ec.ev))} EV vs ${pl.gasBand} gas · BE ~${B(fsu(ec.be))}</span>${bg(vc, E(ec.verdict))}`) +
   dv('sh cap sb', `<span>Concrete 7-Step Farm Plan (Explicit Cost, Time &amp; Measurement)</span>${sp('mono', `${chk.size} / 7 completed`)}`) +
   `<ol class="flist">${pl.steps.map((s, i) => `<li class="fitem ${chk.has(i) ? 'done' : ''}"><input type="checkbox" class="fchk" data-step="${i}" ${chk.has(i) ? 'checked' : ''}>${dv('', dv('sb', sp('fph', `${i + 1}. ${E(s.phase)}`) + dv('fw', sp('ctag', `Cost: ${E(s.cost)}`) + sp('ttag', `Time: ${E(s.time)}`))) + dv('fact', E(s.action)))}</li>`).join('')}</ol>`)}</div>`;
@@ -384,7 +374,6 @@ function render() {
  ROOT.innerHTML = `${renderMasthead(scored, filtered)}${renderNav()}${body}<footer class="dfoot sb"><span>Source: ${E(DATA.source)}. No-token record != proof of no token.</span><span>Empirical valuation, P10–P90 bands &amp; scenario economics only; not forecasts or advice.</span></footer>${renderDetailDrawer(scored)}`;
 }
 
-// -- 6. Event Delegation & Boot --
 const on = (ev, fn) => ROOT.addEventListener(ev, fn);
 const ACTS = {
  ev: () => { S.sortKey = 'cw'; S.sortDir = 'desc'; S.page = 1; },

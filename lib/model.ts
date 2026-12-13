@@ -4225,6 +4225,12 @@ function collateralFor(chain: string): string {
   return 'USDC/ETH';
 }
 
+const CHAIN_DISPLAY: Record<string, string> = { Binance: 'BNB Chain' };
+
+function displayChain(ch: string): string {
+  return CHAIN_DISPLAY[ch] ?? ch;
+}
+
 function selectFarmChains(chains: readonly string[], preferred?: string): { primary: string; secondary: string } {
   if (chains.length === 0) return { primary: 'its primary chain', secondary: 'its primary chain' };
   let primary = chains[0]!;
@@ -4235,7 +4241,7 @@ function selectFarmChains(chains: readonly string[], preferred?: string): { prim
   }
   const secondary =
     chains.find((c) => c !== primary && !isHighFeeChain(c)) ?? chains.find((c) => c !== primary) ?? primary;
-  return { primary, secondary };
+  return { primary: displayChain(primary), secondary: displayChain(secondary) };
 }
 
 type CatFam =
@@ -4601,7 +4607,7 @@ export function buildFarmPlan(
   const walletNote = highFee
     ? `batch L1 funding off-peak to hold gas drag at ~${econ.gas_drag_pct}%`
     : p.chains.length >= 2 && isHighFeeChain(p.chains[0]!)
-      ? `routed to low-fee ${primaryChain} over ${p.chains[0]!} (~${econ.gas_drag_pct}% gas drag)`
+      ? `routed to low-fee ${primaryChain} over ${displayChain(p.chains[0]!)} (~${econ.gas_drag_pct}% gas drag)`
       : `keeping campaign gas drag at ~${econ.gas_drag_pct}%`;
 
   const rawSteps: { phase: string; action: string; cost: string; time: string }[] = [
