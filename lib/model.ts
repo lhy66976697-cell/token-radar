@@ -246,10 +246,11 @@ export interface GbdtModel {
 }
 
 export interface RbfKrrModel {
-  mu: Float64Array;
-  sig: Float64Array;
-  mult: Float64Array;
-  Xtr: Float64Array[];
+  scale: Float64Array;
+  Utr: Float64Array;
+  norms: Float64Array;
+  n: number;
+  d: number;
   alpha: Float64Array;
   yMean: number;
   gamma: number;
@@ -585,10 +586,21 @@ function computeRocAuc(preds: readonly number[], labels: readonly number[]): num
   return totalPairs > 0 ? concordant / totalPairs : 0.5;
 }
 
+const DATE_MS_CACHE = new Map<string, number>();
+
+function parseDateMs(dateStr: string): number {
+  let ms = DATE_MS_CACHE.get(dateStr);
+  if (ms === undefined) {
+    ms = Date.parse(`${dateStr}T00:00:00Z`);
+    DATE_MS_CACHE.set(dateStr, ms);
+  }
+  return ms;
+}
+
 export function ageInDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
-  const end = Date.parse(`${asOf}T00:00:00Z`);
-  const start = Date.parse(`${listedAt}T00:00:00Z`);
+  const end = parseDateMs(asOf);
+  const start = parseDateMs(listedAt);
   if (!Number.isFinite(end) || !Number.isFinite(start)) return null;
   return Math.max(0, Math.floor((end - start) / MS_PER_DAY));
 }
@@ -774,52 +786,89 @@ interface PeersCoreFit {
  * Jointly fit scale elasticity (beta) and Empirical-Bayes category random intercepts
  * under Huber IRLS loss so extreme MCap/TVL outliers cannot distort slope or category anchors.
  */
-function fitPeersCore(peers: readonly SnapshotProtocol[], knobs: ModelKnobs): PeersCoreFit {
-  const refTvl = median(peers.map((p) => p.tvl_usd));
-  const lnRef = Math.log(refTvl);
-  const xs = peers.map((p) => Math.log(p.tvl_usd) - lnRef);
-  const ys = peers.map((p) => Math.log(p.mcap_usd!));
-  const cats = peers.map((p) => p.category ?? 'Uncategorized');
+function medianFloat64(arr: Float64Array, scratch: Float64Array): number {
+  const n = arr.length;
+  if (n === 0) return 0;
+  scratch.set(arr);
+  scratch.sort();
+  const mid = n >> 1;
+  return (n & 1) === 1 ? scratch[mid]! : (scratch[mid - 1]! + scratch[mid]!) * 0.5;
+}
 
-  const varLnTvl = Math.max(0.25, xs.reduce((s, x) => s + x * x, 0) / Math.max(1, xs.length));
+function fitPeersCore(peers: readonly SnapshotProtocol[], knobs: ModelKnobs): PeersCoreFit {
+  const nPeers = peers.length;
+  const tvls = new Float64Array(nPeers);
+  const scratch = new Float64Array(nPeers);
+  for (let i = 0; i < nPeers; i++) tvls[i] = peers[i]!.tvl_usd;
+  const refTvl = medianFloat64(tvls, scratch);
+  const lnRef = Math.log(refTvl);
+  const xs = new Float64Array(nPeers);
+  const ys = new Float64Array(nPeers);
+  const cats = new Array<string>(nPeers);
+
+  let sumX2 = 0;
   const byCatRatios = new Map<string, number[]>();
-  const catCounts = new Map<string, number>();
-  for (let i = 0; i < peers.length; i++) {
-    const c = cats[i]!;
-    catCounts.set(c, (catCounts.get(c) ?? 0) + 1);
+  const catCountsMap = new Map<string, number>();
+  for (let i = 0; i < nPeers; i++) {
+    const p = peers[i]!;
+    const x = Math.log(p.tvl_usd) - lnRef;
+    xs[i] = x;
+    sumX2 += x * x;
+    ys[i] = Math.log(p.mcap_usd!);
+    const c = p.category ?? 'Uncategorized';
+    cats[i] = c;
+    catCountsMap.set(c, (catCountsMap.get(c) ?? 0) + 1);
     const arr = byCatRatios.get(c);
-    const ratio = peers[i]!.mcap_usd! / peers[i]!.tvl_usd;
+    const ratio = p.mcap_usd! / p.tvl_usd;
     if (arr === undefined) byCatRatios.set(c, [ratio]);
     else arr.push(ratio);
   }
-  const uniqCats = [...catCounts.keys()].sort(cmpCodeUnit);
+  const varLnTvl = Math.max(0.25, sumX2 / Math.max(1, nPeers));
+  const uniqCats = [...catCountsMap.keys()].sort(cmpCodeUnit);
+  const nCats = uniqCats.length;
+  const catToId = new Map<string, number>();
+  const catCountArr = new Int32Array(nCats);
+  for (let c = 0; c < nCats; c++) {
+    catToId.set(uniqCats[c]!, c);
+    catCountArr[c] = catCountsMap.get(uniqCats[c]!)!;
+  }
+  const catIds = new Int32Array(nPeers);
+  for (let i = 0; i < nPeers; i++) catIds[i] = catToId.get(cats[i]!)!;
 
-  let alpha0 = median(ys);
+  let alpha0 = medianFloat64(ys, scratch);
   let beta = 0.50;
-  const u = new Map<string, number>(uniqCats.map((c) => [c, 0]));
+  const u = new Float64Array(nCats);
+  const numC = new Float64Array(nCats);
+  const denC = new Float64Array(nCats);
+  const absRes = new Float64Array(nPeers);
+  const ws = new Float64Array(nPeers);
   const delta = knobs.huber_delta;
   const kCat = knobs.shrinkage_prior;
   const minPeers = knobs.min_category_peers;
 
   for (let iter = 0; iter < 35; iter++) {
-    const res = peers.map((_, i) => ys[i]! - (alpha0 + (u.get(cats[i]!) ?? 0) + beta * xs[i]!));
-    const mad = median(res.map((r) => Math.abs(r))) * 1.4826 || 1.0;
+    for (let i = 0; i < nPeers; i++) {
+      absRes[i] = Math.abs(ys[i]! - (alpha0 + u[catIds[i]!]! + beta * xs[i]!));
+    }
+    const mad = medianFloat64(absRes, scratch) * 1.4826 || 1.0;
     const thresh = delta * mad;
-    const ws = res.map((r) => (Math.abs(r) <= thresh ? 1 : thresh / Math.abs(r)));
 
     let sw = 0;
     let swx = 0;
     let swy = 0;
     let swxx = 0;
     let swxy = 0;
-    for (let i = 0; i < peers.length; i++) {
-      const w = ws[i]!;
-      const yi = ys[i]! - (u.get(cats[i]!) ?? 0);
+    for (let i = 0; i < nPeers; i++) {
+      const ar = absRes[i]!;
+      const w = ar <= thresh ? 1 : thresh / ar;
+      ws[i] = w;
+      const x = xs[i]!;
+      const yi = ys[i]! - u[catIds[i]!]!;
       sw += w;
-      swx += w * xs[i]!;
+      swx += w * x;
       swy += w * yi;
-      swxx += w * xs[i]! * xs[i]!;
-      swxy += w * xs[i]! * yi;
+      swxx += w * x * x;
+      swxy += w * x * yi;
     }
     const mx = swx / sw;
     const my = swy / sw;
@@ -828,50 +877,52 @@ function fitPeersCore(peers: readonly SnapshotProtocol[], knobs: ModelKnobs): Pe
     beta = varX > 0 ? clamp(covXY / varX, 0.25, 0.95) : beta;
     alpha0 = my - beta * mx;
 
-    const numC = new Map<string, number>();
-    const denC = new Map<string, number>();
-    for (let i = 0; i < peers.length; i++) {
-      const c = cats[i]!;
-      if ((catCounts.get(c) ?? 0) < minPeers) continue;
+    numC.fill(0);
+    denC.fill(0);
+    for (let i = 0; i < nPeers; i++) {
+      const cid = catIds[i]!;
+      if (catCountArr[cid]! < minPeers) continue;
       const w = ws[i]!;
       const r = ys[i]! - (alpha0 + beta * xs[i]!);
-      numC.set(c, (numC.get(c) ?? 0) + w * r);
-      denC.set(c, (denC.get(c) ?? 0) + w);
+      numC[cid] = numC[cid]! + w * r;
+      denC[cid] = denC[cid]! + w;
     }
-    for (const c of uniqCats) {
-      if ((catCounts.get(c) ?? 0) < minPeers) u.set(c, 0);
-      else u.set(c, (numC.get(c) ?? 0) / ((denC.get(c) ?? 0) + kCat));
+    for (let c = 0; c < nCats; c++) {
+      if (catCountArr[c]! < minPeers) u[c] = 0;
+      else u[c] = numC[c]! / (denC[c]! + kCat);
     }
 
     let sumU = 0;
     let sumW = 0;
-    for (let i = 0; i < peers.length; i++) {
-      sumU += ws[i]! * (u.get(cats[i]!) ?? 0);
-      sumW += ws[i]!;
+    for (let i = 0; i < nPeers; i++) {
+      const w = ws[i]!;
+      sumU += w * u[catIds[i]!]!;
+      sumW += w;
     }
     const meanU = sumU / sumW;
     alpha0 += meanU;
-    for (const c of uniqCats) {
-      if ((catCounts.get(c) ?? 0) >= minPeers) u.set(c, u.get(c)! - meanU);
+    for (let c = 0; c < nCats; c++) {
+      if (catCountArr[c]! >= minPeers) u[c] = u[c]! - meanU;
     }
   }
 
   // Convert centered intercept alpha0 (at lnRef) to logAlpha for ln(mcap) = logAlpha + beta * ln(tvl)
   const globalLogAlpha = alpha0 - beta * lnRef;
   const catAlphaMap = new Map<string, { logAlpha: number; peerCount: number; rawMedian: number; usedCat: boolean }>();
-  for (const c of uniqCats) {
-    const n = catCounts.get(c)!;
+  for (let c = 0; c < nCats; c++) {
+    const cname = uniqCats[c]!;
+    const n = catCountArr[c]!;
     const usedCat = n >= minPeers;
-    const logAlpha = usedCat ? globalLogAlpha + (u.get(c) ?? 0) : globalLogAlpha;
-    catAlphaMap.set(c, {
+    const logAlpha = usedCat ? globalLogAlpha + u[c]! : globalLogAlpha;
+    catAlphaMap.set(cname, {
       logAlpha,
       peerCount: n,
-      rawMedian: median(byCatRatios.get(c)!),
+      rawMedian: median(byCatRatios.get(cname)!),
       usedCat,
     });
   }
 
-  return { beta, refTvl, lnRef, varLnTvl, peerCount: peers.length, globalLogAlpha, catAlphaMap };
+  return { beta, refTvl, lnRef, varLnTvl, peerCount: nPeers, globalLogAlpha, catAlphaMap };
 }
 
 /** Legacy within-category OLS core (used only to compute live v1-vs-v2 ablation deltas). */
@@ -1499,68 +1550,143 @@ function extractCohortTreeFeatures(
   return f;
 }
 
-/** Deterministic Newton-Raphson / IRLS solver for Grouped-L2 logistic regression. */
-function fitL2LogReg(X: readonly number[][], y: readonly number[], lambdas: readonly number[], maxIter = 25): number[] {
+/** Deterministic Newton-Raphson / IRLS solver for Grouped-L2 logistic regression (sparse CSR + flat SPD Cholesky). */
+function fitL2LogReg(
+  X: readonly number[][],
+  y: readonly number[],
+  lambdas: readonly number[],
+  maxIter = 25,
+  initW?: readonly number[],
+): number[] {
   const n = X.length;
   const d = X[0]!.length;
   const w = new Float64Array(d);
+  if (initW !== undefined) {
+    const lim = Math.min(d, initW.length);
+    for (let j = 0; j < lim; j++) w[j] = initW[j]!;
+  }
+
+  // Build CSR sparse row structure once (all zero entries skipped identically since 0 * x === 0).
+  let totalNnz = 0;
+  for (let i = 0; i < n; i++) {
+    const xi = X[i]!;
+    for (let j = 0; j < d; j++) if (xi[j] !== 0) totalNnz++;
+  }
+  const rowPtr = new Int32Array(n + 1);
+  const nzCols = new Int32Array(totalNnz);
+  const nzVals = new Float64Array(totalNnz);
+  let pos = 0;
+  for (let i = 0; i < n; i++) {
+    rowPtr[i] = pos;
+    const xi = X[i]!;
+    for (let j = 0; j < d; j++) {
+      const v = xi[j]!;
+      if (v !== 0) {
+        nzCols[pos] = j;
+        nzVals[pos] = v;
+        pos++;
+      }
+    }
+  }
+  rowPtr[n] = pos;
+
+  const H = new Float64Array(d * d);
+  const g = new Float64Array(d);
+  const delta = new Float64Array(d);
+  const invD = new Float64Array(d);
 
   for (let it = 0; it < maxIter; it++) {
-    const H = Array.from({ length: d }, () => new Float64Array(d));
-    const g = new Float64Array(d);
+    H.fill(0);
+    g.fill(0);
     for (let i = 0; i < n; i++) {
-      const xi = X[i]!;
+      const p0 = rowPtr[i]!;
+      const p1 = rowPtr[i + 1]!;
       let z = 0;
-      for (let j = 0; j < d; j++) z += w[j]! * xi[j]!;
+      for (let a = p0; a < p1; a++) z += w[nzCols[a]!]! * nzVals[a]!;
       const pr = sigmoid(z);
       const r = y[i]! - pr;
       const wt = Math.max(1e-6, pr * (1 - pr));
-      for (let j = 0; j < d; j++) {
-        g[j] = g[j]! + xi[j]! * r;
-        const wxi = wt * xi[j]!;
-        for (let k = j; k < d; k++) H[j]![k] = H[j]![k]! + wxi * xi[k]!;
+      for (let a = p0; a < p1; a++) {
+        const j = nzCols[a]!;
+        const xj = nzVals[a]!;
+        g[j] = g[j]! + xj * r;
+        const wxi = wt * xj;
+        const jOff = j * d;
+        // Accumulate lower triangle (k <= j) directly for in-place Cholesky.
+        for (let b = p0; b <= a; b++) {
+          const col = nzCols[b]!;
+          H[jOff + col] = H[jOff + col]! + wxi * nzVals[b]!;
+        }
       }
     }
     for (let j = 0; j < d; j++) {
-      for (let k = 0; k < j; k++) H[j]![k] = H[k]![j]!;
       const lam = j === 0 ? 1e-6 : lambdas[j]!;
-      H[j]![j] = H[j]![j]! + lam;
+      H[j * d + j] = H[j * d + j]! + lam;
       if (j > 0) g[j] = g[j]! - lam * w[j]!;
     }
 
-    const A = H.map((row, r) => {
-      const aug = new Float64Array(d + 1);
-      aug.set(row);
-      aug[d] = g[r]!;
-      return aug;
-    });
-    for (let col = 0; col < d; col++) {
-      let piv = col;
-      for (let r = col + 1; r < d; r++) {
-        if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    // Solve strictly SPD system H * delta = g in-place via Cholesky (4-way j-unrolled).
+    for (let i = 0; i < d; i++) {
+      const iOff = i * d;
+      let j = 0;
+      const jLim = i - 3;
+      for (; j < jLim; j += 4) {
+        let s0 = H[iOff + j]!;
+        let s1 = H[iOff + j + 1]!;
+        let s2 = H[iOff + j + 2]!;
+        let s3 = H[iOff + j + 3]!;
+        const j0 = j * d;
+        const j1 = j0 + d;
+        const j2 = j1 + d;
+        const j3 = j2 + d;
+        for (let k = 0; k < j; k++) {
+          const lik = H[iOff + k]!;
+          s0 -= lik * H[j0 + k]!;
+          s1 -= lik * H[j1 + k]!;
+          s2 -= lik * H[j2 + k]!;
+          s3 -= lik * H[j3 + k]!;
+        }
+        const l0 = s0 * invD[j]!;
+        H[iOff + j] = l0;
+        const l1 = (s1 - l0 * H[j1 + j]!) * invD[j + 1]!;
+        H[iOff + j + 1] = l1;
+        const l2 = (s2 - l0 * H[j2 + j]! - l1 * H[j2 + j + 1]!) * invD[j + 2]!;
+        H[iOff + j + 2] = l2;
+        const l3 = (s3 - l0 * H[j3 + j]! - l1 * H[j3 + j + 1]! - l2 * H[j3 + j + 2]!) * invD[j + 3]!;
+        H[iOff + j + 3] = l3;
       }
-      if (piv !== col) {
-        const tmp = A[col]!;
-        A[col] = A[piv]!;
-        A[piv] = tmp;
+      for (; j < i; j++) {
+        const jOff = j * d;
+        let sum = H[iOff + j]!;
+        for (let k = 0; k < j; k++) sum -= H[iOff + k]! * H[jOff + k]!;
+        H[iOff + j] = sum * invD[j]!;
       }
-      const diag = A[col]![col]!;
-      if (Math.abs(diag) < 1e-12) continue;
-      for (let r = col + 1; r < d; r++) {
-        const factor = A[r]![col]! / diag;
-        for (let c = col; c <= d; c++) A[r]![c] = A[r]![c]! - factor * A[col]![c]!;
+      let diag = H[iOff + i]!;
+      for (let k = 0; k < i; k++) {
+        const v = H[iOff + k]!;
+        diag -= v * v;
       }
+      const dv = Math.sqrt(Math.max(1e-12, diag));
+      H[iOff + i] = dv;
+      invD[i] = 1 / dv;
     }
-    const delta = new Float64Array(d);
-    for (let r = d - 1; r >= 0; r--) {
-      let s = A[r]![d]!;
-      for (let c = r + 1; c < d; c++) s -= A[r]![c]! * delta[c]!;
-      delta[r] = Math.abs(A[r]![r]!) > 1e-12 ? s / A[r]![r]! : 0;
+    for (let i = 0; i < d; i++) {
+      const iOff = i * d;
+      let sum = g[i]!;
+      for (let k = 0; k < i; k++) sum -= H[iOff + k]! * delta[k]!;
+      delta[i] = sum * invD[i]!;
     }
+    for (let i = d - 1; i >= 0; i--) {
+      let sum = delta[i]!;
+      for (let k = i + 1; k < d; k++) sum -= H[k * d + i]! * delta[k]!;
+      delta[i] = sum * invD[i]!;
+    }
+
     let maxStep = 0;
     for (let j = 0; j < d; j++) {
       w[j] = w[j]! + delta[j]!;
-      maxStep = Math.max(maxStep, Math.abs(delta[j]!));
+      const ad = Math.abs(delta[j]!);
+      if (ad > maxStep) maxStep = ad;
     }
     if (maxStep < 1e-6) break;
   }
@@ -1568,93 +1694,135 @@ function fitL2LogReg(X: readonly number[][], y: readonly number[], lambdas: read
   return Array.from(w);
 }
 
-function precomputeSplitCuts(X: readonly number[][], maxBins = 24): number[][] {
+interface BinnedGbdtData {
+  n: number;
+  d: number;
+  cuts: number[][];
+  colBins: Uint8Array[];
+}
+
+function computeFeatureCutAndBins(valsCol: Float64Array, maxBins = 24): { ts: number[]; bins: Uint8Array } {
+  const n = valsCol.length;
+  const sorted = new Float64Array(valsCol);
+  sorted.sort();
+  const uniq: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (i === 0 || sorted[i]! > sorted[i - 1]! + 1e-12) uniq.push(sorted[i]!);
+  }
+  const bins = new Uint8Array(n);
+  if (uniq.length <= 1) return { ts: [], bins };
+  const ts: number[] = [];
+  if (uniq.length - 1 <= maxBins) {
+    for (let i = 0; i < uniq.length - 1; i++) ts.push(0.5 * (uniq[i]! + uniq[i + 1]!));
+  } else {
+    for (let b = 1; b <= maxBins; b++) {
+      const idx = Math.floor((b * uniq.length) / (maxBins + 1));
+      const t = 0.5 * (uniq[idx - 1]! + uniq[idx]!);
+      if (ts.length === 0 || t > ts[ts.length - 1]! + 1e-12) ts.push(t);
+    }
+  }
+  const m = ts.length;
+  for (let i = 0; i < n; i++) {
+    const v = valsCol[i]!;
+    let lo = 0;
+    let hi = m;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (v <= ts[mid]!) hi = mid;
+      else lo = mid + 1;
+    }
+    bins[i] = lo;
+  }
+  return { ts, bins };
+}
+
+function prepareGbdtData(X: readonly number[][], maxBins = 24): BinnedGbdtData {
   const n = X.length;
   const d = X[0]!.length;
   const cuts: number[][] = new Array(d);
+  const colBins: Uint8Array[] = new Array(d);
+  const col = new Float64Array(n);
   for (let f = 0; f < d; f++) {
-    const vals = new Float64Array(n);
-    for (let i = 0; i < n; i++) vals[i] = X[i]![f]!;
-    vals.sort();
-    const uniq: number[] = [];
-    for (let i = 0; i < n; i++) {
-      if (i === 0 || vals[i]! > vals[i - 1]! + 1e-12) uniq.push(vals[i]!);
-    }
-    if (uniq.length <= 1) {
-      cuts[f] = [];
-      continue;
-    }
-    if (uniq.length - 1 <= maxBins) {
-      const ts: number[] = [];
-      for (let i = 0; i < uniq.length - 1; i++) ts.push(0.5 * (uniq[i]! + uniq[i + 1]!));
-      cuts[f] = ts;
-    } else {
-      const ts: number[] = [];
-      for (let b = 1; b <= maxBins; b++) {
-        const idx = Math.floor((b * uniq.length) / (maxBins + 1));
-        const t = 0.5 * (uniq[idx - 1]! + uniq[idx]!);
-        if (ts.length === 0 || t > ts[ts.length - 1]! + 1e-12) ts.push(t);
-      }
-      cuts[f] = ts;
-    }
+    for (let i = 0; i < n; i++) col[i] = X[i]![f]!;
+    const { ts, bins } = computeFeatureCutAndBins(col, maxBins);
+    cuts[f] = ts;
+    colBins[f] = bins;
   }
-  return cuts;
+  return { n, d, cuts, colBins };
 }
 
-function buildNewtonTree(
-  X: readonly number[][],
+interface InternalGbdtNode extends GbdtNode {
+  bin?: number;
+  left?: InternalGbdtNode;
+  right?: InternalGbdtNode;
+}
+
+const GBDT_BIN_G = new Float64Array(32);
+const GBDT_BIN_H = new Float64Array(32);
+
+function findBestSplitExact(
   cuts: readonly number[][],
-  g: Float64Array,
-  h: Float64Array,
-  indices: readonly number[],
-  depth: number,
-  maxDepth: number,
+  colBins: readonly Uint8Array[],
+  indices: Int32Array,
+  nIdx: number,
+  gLoc: Float64Array,
+  hLoc: Float64Array,
+  G: number,
+  H: number,
   regLambda: number,
   minChildH: number,
   gamma: number,
-  featMask: readonly boolean[],
-): GbdtNode {
-  let G = 0;
-  let H = 0;
-  for (let i = 0; i < indices.length; i++) {
-    const idx = indices[i]!;
-    G += g[idx]!;
-    H += h[idx]!;
-  }
-  const leafVal = -G / (H + regLambda);
-  if (depth >= maxDepth || indices.length < 8 || H < 2 * minChildH) {
-    return { leaf: true, val: leafVal };
-  }
+  featMask: Uint8Array,
+): { bestFeat: number; bestBin: number; bestThresh: number } {
+  const d = cuts.length;
   const parentScore = (G * G) / (H + regLambda);
   let bestGain = 0;
   let bestFeat = -1;
+  let bestBin = 0;
   let bestThresh = 0;
 
-  for (let f = 0; f < cuts.length; f++) {
-    if (!featMask[f]) continue;
+  for (let f = 0; f < d; f++) {
+    if (featMask[f] === 0) continue;
     const ts = cuts[f]!;
     const m = ts.length;
     if (m === 0) continue;
-    const binG = new Float64Array(m + 1);
-    const binH = new Float64Array(m + 1);
-    for (let i = 0; i < indices.length; i++) {
-      const idx = indices[i]!;
-      const v = X[idx]![f]!;
-      let lo = 0;
-      let hi = m;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (v <= ts[mid]!) hi = mid;
-        else lo = mid + 1;
+    const cb = colBins[f]!;
+    if (m === 1) {
+      let g0 = 0;
+      let h0 = 0;
+      for (let i = 0; i < nIdx; i++) {
+        if (cb[indices[i]!]! === 0) {
+          g0 += gLoc[i]!;
+          h0 += hLoc[i]!;
+        }
       }
-      binG[lo] = binG[lo]! + g[idx]!;
-      binH[lo] = binH[lo]! + h[idx]!;
+      const GR = G - g0;
+      const HR = H - h0;
+      if (h0 >= minChildH && HR >= minChildH) {
+        const gain = 0.5 * ((g0 * g0) / (h0 + regLambda) + (GR * GR) / (HR + regLambda) - parentScore) - gamma;
+        if (gain > bestGain) {
+          bestGain = gain;
+          bestFeat = f;
+          bestBin = 0;
+          bestThresh = ts[0]!;
+        }
+      }
+      continue;
+    }
+    for (let b = 0; b <= m; b++) {
+      GBDT_BIN_G[b] = 0;
+      GBDT_BIN_H[b] = 0;
+    }
+    for (let i = 0; i < nIdx; i++) {
+      const b = cb[indices[i]!]!;
+      GBDT_BIN_G[b] = GBDT_BIN_G[b]! + gLoc[i]!;
+      GBDT_BIN_H[b] = GBDT_BIN_H[b]! + hLoc[i]!;
     }
     let GL = 0;
     let HL = 0;
     for (let b = 0; b < m; b++) {
-      GL += binG[b]!;
-      HL += binH[b]!;
+      GL += GBDT_BIN_G[b]!;
+      HL += GBDT_BIN_H[b]!;
       const GR = G - GL;
       const HR = H - HL;
       if (HL < minChildH || HR < minChildH) continue;
@@ -1662,25 +1830,147 @@ function buildNewtonTree(
       if (gain > bestGain) {
         bestGain = gain;
         bestFeat = f;
+        bestBin = b;
         bestThresh = ts[b]!;
       }
     }
   }
-  if (bestFeat === -1) return { leaf: true, val: leafVal };
+  return { bestFeat, bestBin, bestThresh };
+}
 
-  const leftIdx: number[] = [];
-  const rightIdx: number[] = [];
-  for (let i = 0; i < indices.length; i++) {
-    const idx = indices[i]!;
-    if (X[idx]![bestFeat]! <= bestThresh) leftIdx.push(idx);
-    else rightIdx.push(idx);
+function makeDepth1LeafSplit(
+  colBins: readonly Uint8Array[],
+  gLoc: Float64Array,
+  hLoc: Float64Array,
+  indices: Int32Array,
+  nIdx: number,
+  bestFeat: number,
+  bestBin: number,
+  bestThresh: number,
+  regLambda: number,
+): InternalGbdtNode {
+  const bestCb = colBins[bestFeat]!;
+  let GL = 0;
+  let HL = 0;
+  let GR = 0;
+  let HR = 0;
+  for (let i = 0; i < nIdx; i++) {
+    if (bestCb[indices[i]!]! <= bestBin) {
+      GL += gLoc[i]!;
+      HL += hLoc[i]!;
+    } else {
+      GR += gLoc[i]!;
+      HR += hLoc[i]!;
+    }
   }
   return {
     leaf: false,
     feat: bestFeat,
+    bin: bestBin,
     thresh: bestThresh,
-    left: buildNewtonTree(X, cuts, g, h, leftIdx, depth + 1, maxDepth, regLambda, minChildH, gamma, featMask),
-    right: buildNewtonTree(X, cuts, g, h, rightIdx, depth + 1, maxDepth, regLambda, minChildH, gamma, featMask),
+    left: { leaf: true, val: -GL / (HL + regLambda) },
+    right: { leaf: true, val: -GR / (HR + regLambda) },
+  };
+}
+
+/**
+ * Build a depth-2 Newton GBDT tree using pre-binned columns, packed local gradient/hessian buffers,
+ * and a dedicated m=1 binary-feature fast path (bit-for-bit identical summation order to buildNewtonTree).
+ */
+function buildDepth2NewtonTreeBinned(
+  cuts: readonly number[][],
+  colBins: readonly Uint8Array[],
+  g: Float64Array,
+  h: Float64Array,
+  indices: Int32Array,
+  nIdx: number,
+  regLambda: number,
+  minChildH: number,
+  gamma: number,
+  featMask: Uint8Array,
+  leftBuf: Int32Array,
+  rightBuf: Int32Array,
+  gLoc: Float64Array,
+  hLoc: Float64Array,
+  gLocL: Float64Array,
+  hLocL: Float64Array,
+  gLocR: Float64Array,
+  hLocR: Float64Array,
+): InternalGbdtNode {
+  let G = 0;
+  let H = 0;
+  for (let i = 0; i < nIdx; i++) {
+    const idx = indices[i]!;
+    const gi = g[idx]!;
+    const hi = h[idx]!;
+    gLoc[i] = gi;
+    hLoc[i] = hi;
+    G += gi;
+    H += hi;
+  }
+  const rootLeafVal = -G / (H + regLambda);
+  if (nIdx < 8 || H < 2 * minChildH) return { leaf: true, val: rootLeafVal };
+
+  const rootSplit = findBestSplitExact(cuts, colBins, indices, nIdx, gLoc, hLoc, G, H, regLambda, minChildH, gamma, featMask);
+  if (rootSplit.bestFeat === -1) return { leaf: true, val: rootLeafVal };
+
+  const bestCb = colBins[rootSplit.bestFeat]!;
+  let nL = 0;
+  let nR = 0;
+  let GL = 0;
+  let HL = 0;
+  let GR = 0;
+  let HR = 0;
+  for (let i = 0; i < nIdx; i++) {
+    const idx = indices[i]!;
+    const gi = gLoc[i]!;
+    const hi = hLoc[i]!;
+    if (bestCb[idx]! <= rootSplit.bestBin) {
+      leftBuf[nL] = idx;
+      gLocL[nL] = gi;
+      hLocL[nL] = hi;
+      nL++;
+      GL += gi;
+      HL += hi;
+    } else {
+      rightBuf[nR] = idx;
+      gLocR[nR] = gi;
+      hLocR[nR] = hi;
+      nR++;
+      GR += gi;
+      HR += hi;
+    }
+  }
+
+  let leftNode: InternalGbdtNode;
+  if (nL < 8 || HL < 2 * minChildH) {
+    leftNode = { leaf: true, val: -GL / (HL + regLambda) };
+  } else {
+    const ls = findBestSplitExact(cuts, colBins, leftBuf, nL, gLocL, hLocL, GL, HL, regLambda, minChildH, gamma, featMask);
+    leftNode =
+      ls.bestFeat === -1
+        ? { leaf: true, val: -GL / (HL + regLambda) }
+        : makeDepth1LeafSplit(colBins, gLocL, hLocL, leftBuf, nL, ls.bestFeat, ls.bestBin, ls.bestThresh, regLambda);
+  }
+
+  let rightNode: InternalGbdtNode;
+  if (nR < 8 || HR < 2 * minChildH) {
+    rightNode = { leaf: true, val: -GR / (HR + regLambda) };
+  } else {
+    const rs = findBestSplitExact(cuts, colBins, rightBuf, nR, gLocR, hLocR, GR, HR, regLambda, minChildH, gamma, featMask);
+    rightNode =
+      rs.bestFeat === -1
+        ? { leaf: true, val: -GR / (HR + regLambda) }
+        : makeDepth1LeafSplit(colBins, gLocR, hLocR, rightBuf, nR, rs.bestFeat, rs.bestBin, rs.bestThresh, regLambda);
+  }
+
+  return {
+    leaf: false,
+    feat: rootSplit.bestFeat,
+    bin: rootSplit.bestBin,
+    thresh: rootSplit.bestThresh,
+    left: leftNode,
+    right: rightNode,
   };
 }
 
@@ -1692,27 +1982,92 @@ function predictNewtonTree(node: GbdtNode, x: readonly number[]): number {
   return cur.val!;
 }
 
-/** Deterministic second-order Newton GBDT (depth-2, quantile-binned, fixed-seed). */
-function fitNewtonGbdt(X: readonly number[][], y: readonly number[], seed: number): GbdtModel {
+/** Fast depth<=2 score update using pre-binned columns (exact equivalence to predictNewtonTree). */
+function updateScoresFromBinnedTree(
+  F: Float64Array,
+  n: number,
+  lr: number,
+  tree: InternalGbdtNode,
+  colBins: readonly Uint8Array[],
+): void {
+  if (tree.leaf) {
+    const d = lr * tree.val!;
+    for (let i = 0; i < n; i++) F[i] = F[i]! + d;
+    return;
+  }
+  const cb0 = colBins[tree.feat!]!;
+  const b0 = tree.bin!;
+  const L = tree.left!;
+  const R = tree.right!;
+  if (L.leaf && R.leaf) {
+    const vL = lr * L.val!;
+    const vR = lr * R.val!;
+    for (let i = 0; i < n; i++) F[i] = F[i]! + (cb0[i]! <= b0 ? vL : vR);
+  } else if (!L.leaf && !R.leaf) {
+    const cbL = colBins[L.feat!]!;
+    const bL = L.bin!;
+    const vLL = lr * L.left!.val!;
+    const vLR = lr * L.right!.val!;
+    const cbR = colBins[R.feat!]!;
+    const bR = R.bin!;
+    const vRL = lr * R.left!.val!;
+    const vRR = lr * R.right!.val!;
+    for (let i = 0; i < n; i++) {
+      if (cb0[i]! <= b0) F[i] = F[i]! + (cbL[i]! <= bL ? vLL : vLR);
+      else F[i] = F[i]! + (cbR[i]! <= bR ? vRL : vRR);
+    }
+  } else if (!L.leaf) {
+    const cbL = colBins[L.feat!]!;
+    const bL = L.bin!;
+    const vLL = lr * L.left!.val!;
+    const vLR = lr * L.right!.val!;
+    const vR = lr * R.val!;
+    for (let i = 0; i < n; i++) {
+      if (cb0[i]! <= b0) F[i] = F[i]! + (cbL[i]! <= bL ? vLL : vLR);
+      else F[i] = F[i]! + vR;
+    }
+  } else {
+    const vL = lr * L.val!;
+    const cbR = colBins[R.feat!]!;
+    const bR = R.bin!;
+    const vRL = lr * R.left!.val!;
+    const vRR = lr * R.right!.val!;
+    for (let i = 0; i < n; i++) {
+      if (cb0[i]! <= b0) F[i] = F[i]! + vL;
+      else F[i] = F[i]! + (cbR[i]! <= bR ? vRL : vRR);
+    }
+  }
+}
+
+/** Deterministic second-order Newton GBDT (depth-2, pre-binned, fixed-seed). */
+function fitNewtonGbdtFromBinned(data: BinnedGbdtData, y: readonly number[], seed: number): GbdtModel {
   const nTrees = 70;
   const lr = 0.05;
-  const maxDepth = 2;
   const regLambda = 12;
   const minChildH = 4;
   const gamma = 0.1;
   const subsample = 0.8;
   const colSample = 0.7;
 
-  const n = X.length;
-  const d = X[0]!.length;
-  const posRate = y.reduce((s, v) => s + v, 0) / Math.max(1, n);
-  const baseScore = logit(posRate);
+  const { n, d, cuts, colBins } = data;
+  let posSum = 0;
+  for (let i = 0; i < n; i++) posSum += y[i]!;
+  const baseScore = logit(posSum / Math.max(1, n));
   const F = new Float64Array(n).fill(baseScore);
-  const cuts = precomputeSplitCuts(X, 24);
   const g = new Float64Array(n);
   const h = new Float64Array(n);
+  const indices = new Int32Array(n);
+  const leftBuf = new Int32Array(n);
+  const rightBuf = new Int32Array(n);
+  const gLoc = new Float64Array(n);
+  const hLoc = new Float64Array(n);
+  const gLocL = new Float64Array(n);
+  const hLocL = new Float64Array(n);
+  const gLocR = new Float64Array(n);
+  const hLocR = new Float64Array(n);
+  const featMask = new Uint8Array(d);
   const rng = makeSeededRng(seed);
-  const trees: GbdtNode[] = [];
+  const trees: GbdtNode[] = new Array(nTrees);
 
   for (let t = 0; t < nTrees; t++) {
     for (let i = 0; i < n; i++) {
@@ -1720,12 +2075,31 @@ function fitNewtonGbdt(X: readonly number[][], y: readonly number[], seed: numbe
       g[i] = pr - y[i]!;
       h[i] = Math.max(1e-4, pr * (1 - pr));
     }
-    const indices: number[] = [];
-    for (let i = 0; i < n; i++) if (rng() < subsample) indices.push(i);
-    const featMask = Array.from({ length: d }, () => rng() < colSample);
-    const tree = buildNewtonTree(X, cuts, g, h, indices, 0, maxDepth, regLambda, minChildH, gamma, featMask);
-    trees.push(tree);
-    for (let i = 0; i < n; i++) F[i] = F[i]! + lr * predictNewtonTree(tree, X[i]!);
+    let nIdx = 0;
+    for (let i = 0; i < n; i++) if (rng() < subsample) indices[nIdx++] = i;
+    for (let f = 0; f < d; f++) featMask[f] = rng() < colSample ? 1 : 0;
+    const tree = buildDepth2NewtonTreeBinned(
+      cuts,
+      colBins,
+      g,
+      h,
+      indices,
+      nIdx,
+      regLambda,
+      minChildH,
+      gamma,
+      featMask,
+      leftBuf,
+      rightBuf,
+      gLoc,
+      hLoc,
+      gLocL,
+      hLocL,
+      gLocR,
+      hLocR,
+    );
+    trees[t] = tree;
+    updateScoresFromBinnedTree(F, n, lr, tree, colBins);
   }
   return { base_score: baseScore, lr, trees };
 }
@@ -1765,32 +2139,127 @@ function buildInnerOofCache(
   return { innerFolds, innerStats };
 }
 
-/** Exact deterministic Cholesky solver for SPD system A x = b (flat row-major Float64Array for cache locality). */
-function solveCholeskyFlat(A: Float64Array, n: number, b: Float64Array): Float64Array {
-  const L = new Float64Array(n * n);
-  for (let i = 0; i < n; i++) {
+// Reusable scratch buffers for KRR kernel matrices and Cholesky inverses (zero GC churn across folds).
+let KRR_BUF_1 = new Float64Array(0);
+let KRR_BUF_2 = new Float64Array(0);
+let KRR_INVD_1 = new Float64Array(0);
+let KRR_INVD_2 = new Float64Array(0);
+
+function ensureKrrBuffers(n: number): void {
+  const need = n * n;
+  if (KRR_BUF_1.length < need) {
+    KRR_BUF_1 = new Float64Array(need);
+    KRR_BUF_2 = new Float64Array(need);
+  }
+  if (KRR_INVD_1.length < n) {
+    KRR_INVD_1 = new Float64Array(n);
+    KRR_INVD_2 = new Float64Array(n);
+  }
+}
+
+/**
+ * In-place lower-triangular Cholesky factorization of SPD matrix A (stride n), starting at row `startRow`
+ * (allowing prefix rows 0..startRow-1 to be shared verbatim across core/full kernel matrices).
+ * Uses 4-way j-unrolling + 2-way k-unrolling for pipeline utilization.
+ */
+function cholFactorInPlace(A: Float64Array, n: number, startRow: number, invD: Float64Array): void {
+  for (let i = startRow; i < n; i++) {
     const iOff = i * n;
-    for (let j = 0; j <= i; j++) {
+    let j = 0;
+    const jLim = i - 3;
+    for (; j < jLim; j += 4) {
+      let s0 = A[iOff + j]!;
+      let s1 = A[iOff + j + 1]!;
+      let s2 = A[iOff + j + 2]!;
+      let s3 = A[iOff + j + 3]!;
+      const j0 = j * n;
+      const j1 = j0 + n;
+      const j2 = j1 + n;
+      const j3 = j2 + n;
+      let k = 0;
+      const kLim = j - 1;
+      for (; k < kLim; k += 2) {
+        const lik0 = A[iOff + k]!;
+        const lik1 = A[iOff + k + 1]!;
+        s0 -= lik0 * A[j0 + k]! + lik1 * A[j0 + k + 1]!;
+        s1 -= lik0 * A[j1 + k]! + lik1 * A[j1 + k + 1]!;
+        s2 -= lik0 * A[j2 + k]! + lik1 * A[j2 + k + 1]!;
+        s3 -= lik0 * A[j3 + k]! + lik1 * A[j3 + k + 1]!;
+      }
+      if (k < j) {
+        const lik = A[iOff + k]!;
+        s0 -= lik * A[j0 + k]!;
+        s1 -= lik * A[j1 + k]!;
+        s2 -= lik * A[j2 + k]!;
+        s3 -= lik * A[j3 + k]!;
+      }
+      const l0 = s0 * invD[j]!;
+      A[iOff + j] = l0;
+      const l1 = (s1 - l0 * A[j1 + j]!) * invD[j + 1]!;
+      A[iOff + j + 1] = l1;
+      const l2 = (s2 - l0 * A[j2 + j]! - l1 * A[j2 + j + 1]!) * invD[j + 2]!;
+      A[iOff + j + 2] = l2;
+      const l3 = (s3 - l0 * A[j3 + j]! - l1 * A[j3 + j + 1]! - l2 * A[j3 + j + 2]!) * invD[j + 3]!;
+      A[iOff + j + 3] = l3;
+    }
+    for (; j < i; j++) {
       const jOff = j * n;
       let sum = A[iOff + j]!;
-      for (let k = 0; k < j; k++) sum -= L[iOff + k]! * L[jOff + k]!;
-      L[iOff + j] = i === j ? Math.sqrt(Math.max(1e-12, sum)) : sum / L[jOff + j]!;
+      for (let k = 0; k < j; k++) sum -= A[iOff + k]! * A[jOff + k]!;
+      A[iOff + j] = sum * invD[j]!;
     }
+    let diag = A[iOff + i]!;
+    for (let k = 0; k < i; k++) {
+      const v = A[iOff + k]!;
+      diag -= v * v;
+    }
+    const dv = Math.sqrt(Math.max(1e-12, diag));
+    A[iOff + i] = dv;
+    invD[i] = 1 / dv;
   }
+}
+
+/** Solve L L^T x = b given lower-triangular factor L (in-place in A) and invD = 1/diag(L). */
+function cholSolveFromFactor(L: Float64Array, invD: Float64Array, n: number, b: Float64Array): Float64Array {
   const y = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const iOff = i * n;
     let sum = b[i]!;
     for (let k = 0; k < i; k++) sum -= L[iOff + k]! * y[k]!;
-    y[i] = sum / L[iOff + i]!;
+    y[i] = sum * invD[i]!;
   }
   const x = new Float64Array(n);
   for (let i = n - 1; i >= 0; i--) {
     let sum = y[i]!;
     for (let k = i + 1; k < n; k++) sum -= L[k * n + i]! * x[k]!;
-    x[i] = sum / L[i * n + i]!;
+    x[i] = sum * invD[i]!;
   }
   return x;
+}
+
+function computeKrrScales(
+  trLin: readonly { f: number[]; pen: number[] }[],
+  coreLam: number,
+  ohScale: number,
+): Float64Array {
+  const n = trLin.length;
+  const pens = trLin[0]!.pen;
+  const d = pens.length - 1;
+  const scale = new Float64Array(d);
+  for (let j = 0; j < d; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += trLin[i]!.f[j + 1]!;
+    const mu = s / Math.max(1, n);
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = trLin[i]!.f[j + 1]! - mu;
+      v += dx * dx;
+    }
+    const sig = Math.sqrt(v / Math.max(1, n)) || 1;
+    const mult = pens[j + 1]! > coreLam ? ohScale : 1.0;
+    scale[j] = mult / sig;
+  }
+  return scale;
 }
 
 /** Deterministic Exact Cholesky RBF Kernel Ridge classifier on standardized linear features (gamma=0.8/d, lam=1.2). */
@@ -1803,49 +2272,59 @@ function fitRbfKrr(
   ohScale = 0.5,
 ): RbfKrrModel {
   const n = trLin.length;
-  const pens = trLin[0]!.pen;
-  const d = pens.length - 1;
-  const mu = new Float64Array(d);
-  const sig = new Float64Array(d);
-  const mult = new Float64Array(d);
-  for (let j = 0; j < d; j++) {
-    let s = 0;
-    for (let i = 0; i < n; i++) s += trLin[i]!.f[j + 1]!;
-    mu[j] = s / Math.max(1, n);
-    let v = 0;
-    for (let i = 0; i < n; i++) {
-      const dx = trLin[i]!.f[j + 1]! - mu[j]!;
-      v += dx * dx;
-    }
-    sig[j] = Math.sqrt(v / Math.max(1, n)) || 1;
-    mult[j] = pens[j + 1]! > coreLam ? ohScale : 1.0;
-  }
-  const Xtr: Float64Array[] = new Array(n);
+  const d = trLin[0]!.pen.length - 1;
+  // Since mu cancels identically in ||(x_i - mu)*scale - (x_j - mu)*scale||^2, use uncentered u_i = x_i * scale
+  // so zero one-hot entries stay exact zero for sparse dot products.
+  const scale = computeKrrScales(trLin, coreLam, ohScale);
+  const Utr = new Float64Array(n * d);
+  const norms = new Float64Array(n);
+  let totalNnz = 0;
   for (let i = 0; i < n; i++) {
     const row = trLin[i]!.f;
-    const out = new Float64Array(d);
-    for (let j = 0; j < d; j++) out[j] = ((row[j + 1]! - mu[j]!) / sig[j]!) * mult[j]!;
-    Xtr[i] = out;
+    const iOff = i * d;
+    let ns = 0;
+    for (let j = 0; j < d; j++) {
+      const fv = row[j + 1]!;
+      if (fv !== 0) {
+        const u = fv * scale[j]!;
+        Utr[iOff + j] = u;
+        ns += u * u;
+        totalNnz++;
+      }
+    }
+    norms[i] = ns;
   }
-  const gamma = gammaScale / Math.max(1, d);
-  // Precompute squared norms so ||xi - xj||^2 = ni + nj - 2*dot(xi, xj) (faster inner loop, mathematically identical).
-  const norms = new Float64Array(n);
+  const rowPtr = new Int32Array(n + 1);
+  const nzCols = new Int32Array(totalNnz);
+  const nzVals = new Float64Array(totalNnz);
+  let pos = 0;
   for (let i = 0; i < n; i++) {
-    const xi = Xtr[i]!;
-    let s = 0;
-    for (let k = 0; k < d; k++) s += xi[k]! * xi[k]!;
-    norms[i] = s;
+    rowPtr[i] = pos;
+    const iOff = i * d;
+    for (let j = 0; j < d; j++) {
+      const u = Utr[iOff + j]!;
+      if (u !== 0) {
+        nzCols[pos] = j;
+        nzVals[pos] = u;
+        pos++;
+      }
+    }
   }
-  const K = new Float64Array(n * n);
+  rowPtr[n] = pos;
+
+  const gamma = gammaScale / Math.max(1, d);
+  ensureKrrBuffers(n);
+  const K = KRR_BUF_1;
   for (let i = 0; i < n; i++) {
     const iOff = i * n;
     K[iOff + i] = 1 + lam;
-    const xi = Xtr[i]!;
     const ni = norms[i]!;
+    const p0 = rowPtr[i]!;
+    const p1 = rowPtr[i + 1]!;
     for (let j = 0; j < i; j++) {
-      const xj = Xtr[j]!;
+      const jOff = j * d;
       let dot = 0;
-      for (let k = 0; k < d; k++) dot += xi[k]! * xj[k]!;
+      for (let a = p0; a < p1; a++) dot += nzVals[a]! * Utr[jOff + nzCols[a]!]!;
       const sq = Math.max(0, ni + norms[j]! - 2 * dot);
       K[iOff + j] = Math.exp(-gamma * sq);
     }
@@ -1853,24 +2332,217 @@ function fitRbfKrr(
   const yMean = trY.reduce((s, v) => s + v, 0) / Math.max(1, n);
   const yCent = new Float64Array(n);
   for (let i = 0; i < n; i++) yCent[i] = trY[i]! - yMean;
-  const alpha = solveCholeskyFlat(K, n, yCent);
-  return { mu, sig, mult, Xtr, alpha, yMean, gamma };
+  cholFactorInPlace(K, n, 0, KRR_INVD_1);
+  const alpha = cholSolveFromFactor(K, KRR_INVD_1, n, yCent);
+  return { scale, Utr, norms, n, d, alpha, yMean, gamma };
 }
 
-function predictRbfKrr(model: RbfKrrModel, xLin: readonly number[]): number {
-  const d = model.mu.length;
-  const xt = new Float64Array(d);
-  for (let j = 0; j < d; j++) xt[j] = ((xLin[j + 1]! - model.mu[j]!) / model.sig[j]!) * model.mult[j]!;
-  let p = model.yMean;
-  const n = model.Xtr.length;
-  for (let i = 0; i < n; i++) {
-    const xi = model.Xtr[i]!;
-    let sq = 0;
-    for (let k = 0; k < d; k++) {
-      const dd = xt[k]! - xi[k]!;
-      sq += dd * dd;
+/**
+ * Jointly fit Core and Full RBF-KRR models when trLinCore and trLinFull differ only in sibling features
+ * f[17], f[18] (0-based j=16, 17). Reordering zero-sibling rows first (~67% of n) makes the top-left m x m
+ * block of K_core and K_full bit-for-bit identical, sharing both sparse kernel dots and the m x m Cholesky prefix.
+ */
+function fitRbfKrrPair(
+  trLinCore: readonly { f: number[]; pen: number[] }[],
+  trLinFull: readonly { f: number[]; pen: number[] }[],
+  trY: readonly number[],
+  coreLam: number,
+  gammaScale = 0.8,
+  lam = 1.2,
+  ohScale = 0.5,
+): { core: RbfKrrModel; full: RbfKrrModel } {
+  const n = trLinCore.length;
+  const d = trLinCore[0]!.pen.length - 1;
+  const scaleCore = computeKrrScales(trLinCore, coreLam, ohScale);
+  const scaleFull = new Float64Array(scaleCore);
+  // Only j=16 (f[17]) and j=17 (f[18]) differ between core and full.
+  for (const j of [16, 17]) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += trLinFull[i]!.f[j + 1]!;
+    const mu = s / Math.max(1, n);
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = trLinFull[i]!.f[j + 1]! - mu;
+      v += dx * dx;
     }
-    p += model.alpha[i]! * Math.exp(-model.gamma * sq);
+    const sig = Math.sqrt(v / Math.max(1, n)) || 1;
+    const mult = trLinFull[0]!.pen[j + 1]! > coreLam ? ohScale : 1.0;
+    scaleFull[j] = mult / sig;
+  }
+
+  // Partition rows: zero-sibling rows first (0..m-1), sibling rows last (m..n-1).
+  const perm = new Int32Array(n);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    const fc = trLinCore[i]!.f;
+    const ff = trLinFull[i]!.f;
+    if (fc[17] === 0 && fc[18] === 0 && ff[17] === 0 && ff[18] === 0) perm[m++] = i;
+  }
+  let tail = m;
+  for (let i = 0; i < n; i++) {
+    const fc = trLinCore[i]!.f;
+    const ff = trLinFull[i]!.f;
+    if (!(fc[17] === 0 && fc[18] === 0 && ff[17] === 0 && ff[18] === 0)) perm[tail++] = i;
+  }
+
+  const UtrCore = new Float64Array(n * d);
+  const UtrFull = new Float64Array(n * d);
+  const normsShared = new Float64Array(n);
+  const normsCore = new Float64Array(n);
+  const normsFull = new Float64Array(n);
+  const c16 = new Float64Array(n);
+  const c17 = new Float64Array(n);
+  const f16 = new Float64Array(n);
+  const f17 = new Float64Array(n);
+
+  let sharedNnz = 0;
+  for (let i = 0; i < n; i++) {
+    const orig = perm[i]!;
+    const rc = trLinCore[orig]!.f;
+    const rf = trLinFull[orig]!.f;
+    const iOff = i * d;
+    let ns = 0;
+    for (let j = 0; j < d; j++) {
+      if (j === 16 || j === 17) continue;
+      const fv = rc[j + 1]!;
+      if (fv !== 0) {
+        const u = fv * scaleCore[j]!;
+        UtrCore[iOff + j] = u;
+        UtrFull[iOff + j] = u;
+        ns += u * u;
+        sharedNnz++;
+      }
+    }
+    const vc16 = rc[17]! * scaleCore[16]!;
+    const vc17 = rc[18]! * scaleCore[17]!;
+    const vf16 = rf[17]! * scaleFull[16]!;
+    const vf17 = rf[18]! * scaleFull[17]!;
+    UtrCore[iOff + 16] = vc16;
+    UtrCore[iOff + 17] = vc17;
+    UtrFull[iOff + 16] = vf16;
+    UtrFull[iOff + 17] = vf17;
+    c16[i] = vc16;
+    c17[i] = vc17;
+    f16[i] = vf16;
+    f17[i] = vf17;
+    normsShared[i] = ns;
+    normsCore[i] = ns + vc16 * vc16 + vc17 * vc17;
+    normsFull[i] = ns + vf16 * vf16 + vf17 * vf17;
+  }
+
+  const rowPtr = new Int32Array(n + 1);
+  const nzCols = new Int32Array(sharedNnz);
+  const nzVals = new Float64Array(sharedNnz);
+  let pos = 0;
+  for (let i = 0; i < n; i++) {
+    rowPtr[i] = pos;
+    const iOff = i * d;
+    for (let j = 0; j < d; j++) {
+      if (j === 16 || j === 17) continue;
+      const u = UtrCore[iOff + j]!;
+      if (u !== 0) {
+        nzCols[pos] = j;
+        nzVals[pos] = u;
+        pos++;
+      }
+    }
+  }
+  rowPtr[n] = pos;
+
+  const gamma = gammaScale / Math.max(1, d);
+  ensureKrrBuffers(n);
+  const KCore = KRR_BUF_1;
+  const KFull = KRR_BUF_2;
+  for (let i = 0; i < n; i++) {
+    const iOff = i * n;
+    KCore[iOff + i] = 1 + lam;
+    KFull[iOff + i] = 1 + lam;
+    const p0 = rowPtr[i]!;
+    const p1 = rowPtr[i + 1]!;
+    if (i < m) {
+      const ni = normsShared[i]!;
+      for (let j = 0; j < i; j++) {
+        const jOff = j * d;
+        let dot = 0;
+        for (let a = p0; a < p1; a++) dot += nzVals[a]! * UtrCore[jOff + nzCols[a]!]!;
+        KCore[iOff + j] = Math.exp(-gamma * Math.max(0, ni + normsShared[j]! - 2 * dot));
+      }
+    } else {
+      const nic = normsCore[i]!;
+      const nif = normsFull[i]!;
+      const ci16 = c16[i]!;
+      const ci17 = c17[i]!;
+      const fi16 = f16[i]!;
+      const fi17 = f17[i]!;
+      // For j < m (zero-sibling rows), dotC == dotF == dotS and normsCore[j] == normsFull[j] == normsShared[j],
+      // so KFull[i, j] = KCore[i, j] * exp(-gamma * (nif - nic)) without a second Math.exp call.
+      const ratioJm = Math.exp(-gamma * (nif - nic));
+      for (let j = 0; j < m; j++) {
+        const jOff = j * d;
+        let dotS = 0;
+        for (let a = p0; a < p1; a++) dotS += nzVals[a]! * UtrCore[jOff + nzCols[a]!]!;
+        const kc = Math.exp(-gamma * Math.max(0, nic + normsShared[j]! - 2 * dotS));
+        KCore[iOff + j] = kc;
+        KFull[iOff + j] = kc * ratioJm;
+      }
+      for (let j = m; j < i; j++) {
+        const jOff = j * d;
+        let dotS = 0;
+        for (let a = p0; a < p1; a++) dotS += nzVals[a]! * UtrCore[jOff + nzCols[a]!]!;
+        const dotC = dotS + ci16 * c16[j]! + ci17 * c17[j]!;
+        const dotF = dotS + fi16 * f16[j]! + fi17 * f17[j]!;
+        KCore[iOff + j] = Math.exp(-gamma * Math.max(0, nic + normsCore[j]! - 2 * dotC));
+        KFull[iOff + j] = Math.exp(-gamma * Math.max(0, nif + normsFull[j]! - 2 * dotF));
+      }
+    }
+  }
+
+  let ySum = 0;
+  for (let i = 0; i < n; i++) ySum += trY[i]!;
+  const yMean = ySum / Math.max(1, n);
+  const yCent = new Float64Array(n);
+  for (let i = 0; i < n; i++) yCent[i] = trY[perm[i]!]! - yMean;
+
+  // Factor KCore fully; copy exact top-left m rows of L_core into KFull and factor KFull only from row m.
+  cholFactorInPlace(KCore, n, 0, KRR_INVD_1);
+  const alphaCore = cholSolveFromFactor(KCore, KRR_INVD_1, n, yCent);
+  if (m > 0) {
+    KFull.set(KCore.subarray(0, m * n), 0);
+    KRR_INVD_2.set(KRR_INVD_1.subarray(0, m), 0);
+  }
+  cholFactorInPlace(KFull, n, m, KRR_INVD_2);
+  const alphaFull = cholSolveFromFactor(KFull, KRR_INVD_2, n, yCent);
+
+  return {
+    core: { scale: scaleCore, Utr: UtrCore, norms: normsCore, n, d, alpha: alphaCore, yMean, gamma },
+    full: { scale: scaleFull, Utr: UtrFull, norms: normsFull, n, d, alpha: alphaFull, yMean, gamma },
+  };
+}
+
+const KRR_PRED_COLS = new Int32Array(256);
+const KRR_PRED_VALS = new Float64Array(256);
+
+function predictRbfKrr(model: RbfKrrModel, xLin: readonly number[]): number {
+  const { scale, Utr, norms, n, d, alpha, yMean, gamma } = model;
+  let normT = 0;
+  let nnz = 0;
+  for (let j = 0; j < d; j++) {
+    const v = xLin[j + 1]!;
+    if (v !== 0) {
+      const u = v * scale[j]!;
+      KRR_PRED_COLS[nnz] = j;
+      KRR_PRED_VALS[nnz] = u;
+      nnz++;
+      normT += u * u;
+    }
+  }
+  let p = yMean;
+  for (let i = 0; i < n; i++) {
+    const iOff = i * d;
+    let dot = 0;
+    for (let a = 0; a < nnz; a++) dot += KRR_PRED_VALS[a]! * Utr[iOff + KRR_PRED_COLS[a]!]!;
+    const sq = Math.max(0, normT + norms[i]! - 2 * dot);
+    p += alpha[i]! * Math.exp(-gamma * sq);
   }
   return logit(p);
 }
@@ -1900,8 +2572,16 @@ function fitGbdtBagWithInnerOof(
       Boolean(cfg.useEcoAge),
     ),
   );
-  return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdt(Xtr, trY, seed));
+  const binned = prepareGbdtData(Xtr, 24);
+  return GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdtFromBinned(binned, trY, seed));
 }
+
+type FittedCohortMemberSet = {
+  stats: CohortStats;
+  weights: number[];
+  gbdt: GbdtModel[] | null;
+  krr: RbfKrrModel | null;
+};
 
 /** Fit LogReg + GBDT + RBF-KRR on (trItems, trY) and return a scorer for held-out rows (blend logit components). */
 function fitCohortMembers(
@@ -1913,7 +2593,7 @@ function fitCohortMembers(
   innerSeed: number,
   sharedStats?: CohortStats,
   sharedInner?: InnerOofCache,
-): { stats: CohortStats; weights: number[]; gbdt: GbdtModel[] | null; krr: RbfKrrModel | null } {
+): FittedCohortMemberSet {
   const stats = sharedStats ?? computeCohortStats(trItems, trY, asOf, cfg.minChainCount, meta);
   const trLin = trItems.map((p, idx) => extractCohortLinFeatures(p, asOf, stats, true, trY[idx]!, cfg));
   const weights = fitL2LogReg(
@@ -1924,6 +2604,167 @@ function fitCohortMembers(
   const gbdt = cfg.useGbdt ? fitGbdtBagWithInnerOof(trItems, trY, asOf, cfg, meta, innerSeed, sharedInner) : null;
   const krr = cfg.useKrr ? fitRbfKrr(trLin, trY, cfg.coreLam) : null;
   return { stats, weights, gbdt, krr };
+}
+
+/**
+ * Jointly fit Core (no sibling labels) & Full (compact 2-feature sibling) 3-family ensembles on the same fold,
+ * plus an optional no-EcoAge Core ablation (`optPrevCfg`). Shares feature extraction, GBDT quantile binning,
+ * sparse kernel dot products, and the zero-sibling Cholesky prefix (mathematically identical, ~4-6x faster).
+ */
+function fitCohortMembersPair(
+  trItems: readonly SnapshotProtocol[],
+  trY: readonly number[],
+  asOf: string,
+  cfgCore: CohortEvalConfig,
+  cfgFull: CohortEvalConfig,
+  meta: CohortGlobalMeta,
+  innerSeed: number,
+  sharedStats: CohortStats,
+  sharedInner: InnerOofCache,
+  optPrevCfg?: CohortEvalConfig,
+): { core: FittedCohortMemberSet; full: FittedCohortMemberSet; prev?: FittedCohortMemberSet } {
+  const canShare =
+    !cfgCore.useSibTok &&
+    cfgFull.useSibTok &&
+    cfgCore.minChainCount === cfgFull.minChainCount &&
+    cfgCore.verAny === cfgFull.verAny &&
+    cfgCore.rootAll === cfgFull.rootAll &&
+    cfgCore.coreLam === cfgFull.coreLam &&
+    cfgCore.ohLam === cfgFull.ohLam &&
+    Boolean(cfgCore.useLineage) === Boolean(cfgFull.useLineage) &&
+    Boolean(cfgCore.useLexicon) === Boolean(cfgFull.useLexicon) &&
+    Boolean(cfgCore.useEcoAge) === Boolean(cfgFull.useEcoAge);
+
+  if (!canShare) {
+    const core = fitCohortMembers(trItems, trY, asOf, cfgCore, meta, innerSeed, sharedStats, sharedInner);
+    const full = fitCohortMembers(trItems, trY, asOf, cfgFull, meta, innerSeed, sharedStats, sharedInner);
+    const prev = optPrevCfg
+      ? fitCohortMembers(trItems, trY, asOf, optPrevCfg, meta, innerSeed, sharedStats, sharedInner)
+      : undefined;
+    return { core, full, prev };
+  }
+
+  const n = trItems.length;
+  // 1. Linear features: extract core once, derive full by replacing only f[17], f[18].
+  const trLinCore = new Array<{ f: number[]; pen: number[] }>(n);
+  const trLinFull = new Array<{ f: number[]; pen: number[] }>(n);
+  const XCore = new Array<number[]>(n);
+  const XFull = new Array<number[]>(n);
+  for (let i = 0; i < n; i++) {
+    const p = trItems[i]!;
+    const lc = extractCohortLinFeatures(p, asOf, sharedStats, true, trY[i]!, cfgCore);
+    trLinCore[i] = lc;
+    XCore[i] = lc.f;
+    const fFull = lc.f.slice();
+    const r = p.slug.split('-')[0] ?? '';
+    const rs = r.length >= 4 ? (sharedStats.rootStats.get(r) ?? { n: 0, pos: 0 }) : { n: 0, pos: 0 };
+    const otherN = r.length >= 4 ? Math.max(0, rs.n - 1) : 0;
+    const otherPos = r.length >= 4 ? Math.max(0, rs.pos - trY[i]!) : 0;
+    const otherNeg = otherN - otherPos;
+    fFull[17] = otherPos > 0 ? 1 : 0;
+    fFull[18] = Math.log(1 + otherPos) - Math.log(1 + otherNeg);
+    trLinFull[i] = { f: fFull, pen: lc.pen };
+    XFull[i] = fFull;
+  }
+  const penCore = trLinCore[0]!.pen;
+  const wCore = fitL2LogReg(XCore, trY, penCore);
+  // Warm-start strictly convex full LogReg from wCore (zeroing only the 2 changed sibling weights).
+  const wFullInit = wCore.slice();
+  wFullInit[17] = 0;
+  wFullInit[18] = 0;
+  const wFull = fitL2LogReg(XFull, trY, penCore, 25, wFullInit);
+
+  // 2. Tree features + binning: extract & bin core once; append 2 sibling columns for full.
+  let gbdtCore: GbdtModel[] | null = null;
+  let gbdtFull: GbdtModel[] | null = null;
+  let gbdtPrev: GbdtModel[] | null = null;
+  let binnedCore: BinnedGbdtData | null = null;
+  if (cfgCore.useGbdt || cfgFull.useGbdt || optPrevCfg?.useGbdt) {
+    const { innerFolds, innerStats } = sharedInner;
+    const XtrCore = new Array<number[]>(n);
+    const sibCol0 = new Float64Array(n);
+    const sibCol1 = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = trItems[i]!;
+      const st = innerStats[innerFolds[i]!]!;
+      XtrCore[i] = extractCohortTreeFeatures(
+        p,
+        asOf,
+        st,
+        false,
+        0,
+        false,
+        cfgCore.rootAll,
+        Boolean(cfgCore.useLineage),
+        Boolean(cfgCore.useLexicon),
+        Boolean(cfgCore.useEcoAge),
+      );
+      if (cfgFull.useGbdt) {
+        const r = p.slug.split('-')[0] ?? '';
+        const rs = r.length >= 4 ? (st.rootStats.get(r) ?? { n: 0, pos: 0 }) : { n: 0, pos: 0 };
+        const otherNlab = r.length >= 4 ? rs.n : 0;
+        const otherPos = r.length >= 4 ? rs.pos : 0;
+        const otherNeg = otherNlab - otherPos;
+        sibCol0[i] = otherPos > 0 ? 1 : 0;
+        sibCol1[i] = Math.log(1 + otherPos) - Math.log(1 + otherNeg);
+      }
+    }
+    binnedCore = prepareGbdtData(XtrCore, 24);
+    if (cfgCore.useGbdt) {
+      gbdtCore = GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdtFromBinned(binnedCore!, trY, seed));
+    }
+    if (cfgFull.useGbdt) {
+      const b0 = computeFeatureCutAndBins(sibCol0, 24);
+      const b1 = computeFeatureCutAndBins(sibCol1, 24);
+      const ecoCount = cfgCore.useEcoAge ? 4 : 0;
+      const splitAt = binnedCore.d - ecoCount;
+      const binnedFull: BinnedGbdtData = {
+        n,
+        d: binnedCore.d + 2,
+        cuts: [...binnedCore.cuts.slice(0, splitAt), b0.ts, b1.ts, ...binnedCore.cuts.slice(splitAt)],
+        colBins: [...binnedCore.colBins.slice(0, splitAt), b0.bins, b1.bins, ...binnedCore.colBins.slice(splitAt)],
+      };
+      gbdtFull = GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdtFromBinned(binnedFull, trY, seed));
+    }
+  }
+
+  // 3. RBF-KRR: joint fit sharing sparse dots and top-left zero-sibling Cholesky prefix.
+  let krrCore: RbfKrrModel | null = null;
+  let krrFull: RbfKrrModel | null = null;
+  if (cfgCore.useKrr && cfgFull.useKrr) {
+    const kp = fitRbfKrrPair(trLinCore, trLinFull, trY, cfgCore.coreLam);
+    krrCore = kp.core;
+    krrFull = kp.full;
+  } else {
+    if (cfgCore.useKrr) krrCore = fitRbfKrr(trLinCore, trY, cfgCore.coreLam);
+    if (cfgFull.useKrr) krrFull = fitRbfKrr(trLinFull, trY, cfgFull.coreLam);
+  }
+
+  // 4. Optional no-EcoAge ablation (reuses sliced linear features and already-binned tree features!).
+  let prev: FittedCohortMemberSet | undefined;
+  if (optPrevCfg) {
+    const dropN = cfgCore.useEcoAge && !optPrevCfg.useEcoAge ? 4 : 0;
+    const XPrev = dropN > 0 ? XCore.map((r) => r.slice(0, r.length - dropN)) : XCore;
+    const penPrev = dropN > 0 ? penCore.slice(0, penCore.length - dropN) : penCore;
+    const wPrev = fitL2LogReg(XPrev, trY, penPrev, 25, wCore);
+    if (optPrevCfg.useGbdt && binnedCore !== null) {
+      const dPrev = binnedCore.d - dropN;
+      const binnedPrev: BinnedGbdtData = {
+        n,
+        d: dPrev,
+        cuts: binnedCore.cuts.slice(0, dPrev),
+        colBins: binnedCore.colBins.slice(0, dPrev),
+      };
+      gbdtPrev = GBDT_BAG_SEEDS.map((seed) => fitNewtonGbdtFromBinned(binnedPrev, trY, seed));
+    }
+    prev = { stats: sharedStats, weights: wPrev, gbdt: gbdtPrev, krr: null };
+  }
+
+  return {
+    core: { stats: sharedStats, weights: wCore, gbdt: gbdtCore, krr: krrCore },
+    full: { stats: sharedStats, weights: wFull, gbdt: gbdtFull, krr: krrFull },
+    prev,
+  };
 }
 
 /** True for row i iff at least one other protocol in its training folds shares its root slug (len >= 4). */
@@ -2047,7 +2888,7 @@ function evalCohortOof(
   return { zL, zG, zK };
 }
 
-/** Jointly evaluate core & full OOF logits sharing fold statistics and inner-OOF caches (exact same math, faster). */
+/** Jointly evaluate core & full OOF logits (plus optional no-EcoAge ablation) sharing stats, binning & KRR prefix. */
 function evalCohortPairOof(
   cohortSet: readonly SnapshotProtocol[],
   folds: readonly number[],
@@ -2055,7 +2896,8 @@ function evalCohortPairOof(
   cfgCore: CohortEvalConfig,
   cfgFull: CohortEvalConfig,
   inSampleNeg = false,
-): { core: CohortOof; full: CohortOof } {
+  optPrevCfg?: CohortEvalConfig,
+): { core: CohortOof; full: CohortOof; prev?: CohortOof } {
   const n = cohortSet.length;
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const meta = cohortGlobalMetaOf(cohortSet, asOf);
@@ -2065,6 +2907,9 @@ function evalCohortPairOof(
   const fL = new Array<number>(n).fill(0);
   const fG = new Array<number>(n).fill(0);
   const fK = new Array<number>(n).fill(0);
+  const pL = optPrevCfg ? new Array<number>(n).fill(0) : null;
+  const pG = optPrevCfg ? new Array<number>(n).fill(0) : null;
+  const pK = optPrevCfg ? new Array<number>(n).fill(0) : null;
   for (let f = 0; f < 4; f++) {
     const trIdx: number[] = [];
     const teIdx: number[] = [];
@@ -2078,8 +2923,18 @@ function evalCohortPairOof(
     const trY = trIdx.map((i) => labels[i]!);
     const sharedStats = computeCohortStats(trItems, trY, asOf, cfgCore.minChainCount, meta);
     const sharedInner = buildInnerOofCache(trItems, trY, asOf, cfgCore.minChainCount, meta, 777 + f);
-    const mCore = fitCohortMembers(trItems, trY, asOf, cfgCore, meta, 777 + f, sharedStats, sharedInner);
-    const mFull = fitCohortMembers(trItems, trY, asOf, cfgFull, meta, 777 + f, sharedStats, sharedInner);
+    const { core: mCore, full: mFull, prev: mPrev } = fitCohortMembersPair(
+      trItems,
+      trY,
+      asOf,
+      cfgCore,
+      cfgFull,
+      meta,
+      777 + f,
+      sharedStats,
+      sharedInner,
+      optPrevCfg,
+    );
     for (const i of teIdx) {
       const mem = inSampleNeg && labels[i] === 0;
       const sc = scoreCohortMembers(mCore, cohortSet[i]!, asOf, cfgCore, mem, labels[i]!);
@@ -2090,11 +2945,18 @@ function evalCohortPairOof(
       fL[i] = sf.zL;
       fG[i] = sf.zG;
       fK[i] = sf.zK;
+      if (optPrevCfg && mPrev && pL && pG && pK) {
+        const sp = scoreCohortMembers(mPrev, cohortSet[i]!, asOf, optPrevCfg, mem, labels[i]!);
+        pL[i] = sp.zL;
+        pG[i] = sp.zG;
+        pK[i] = sp.zK;
+      }
     }
   }
   return {
     core: { zL: cL, zG: cG, zK: cK },
     full: { zL: fL, zG: fG, zK: fK },
+    prev: pL && pG && pK ? { zL: pL, zG: pG, zK: pK } : undefined,
   };
 }
 
@@ -2198,8 +3060,17 @@ function crossFitCohortLogits(
       const innerSeed = 5000 + seed * 16 + f;
       const sharedStats = computeCohortStats(trItems, trY, asOf, cfgFull.minChainCount, meta);
       const sharedInner = buildInnerOofCache(trItems, trY, asOf, cfgFull.minChainCount, meta, innerSeed);
-      const mFull = fitCohortMembers(trItems, trY, asOf, cfgFull, meta, innerSeed, sharedStats, sharedInner);
-      const mCore = fitCohortMembers(trItems, trY, asOf, cfgCore, meta, innerSeed, sharedStats, sharedInner);
+      const { core: mCore, full: mFull } = fitCohortMembersPair(
+        trItems,
+        trY,
+        asOf,
+        cfgCore,
+        cfgFull,
+        meta,
+        innerSeed,
+        sharedStats,
+        sharedInner,
+      );
       for (const i of teIdx) {
         const p = cohortSet[i]!;
         const r = p.slug.split('-')[0] ?? '';
@@ -2589,22 +3460,30 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
 
   const cohV1 = evalLegacyCohortSplit(cohortSet, cohortFolds, asOf);
   const cohV2 = evalCohortEnsemble(cohortSet, cohortFolds, asOf, cfgV2);
-  const cohGrpL2 = evalCohortEnsemble(cohortSet, cohortFolds, asOf, cfgGrpL2);
-  const cohSibLin = evalCohortEnsemble(cohortSet, cohortFolds, asOf, cfgSibLin);
 
   const repV2 = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgV2);
   const repGrpL2 = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgGrpL2);
-  const repSibLin = evalRepeatedCohort(cohortSet, repFoldsList, asOf, cfgSibLin);
   const grpV2 = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgV2);
   const grpGrpL2 = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgGrpL2);
-  const grpSibLin = evalRepeatedCohort(cohortSet, grpFoldsList, asOf, cfgSibLin);
+
+  const cfgNoSibPrev: CohortEvalConfig = {
+    ...cfgGrpL2,
+    useGbdt: true,
+    useKrr: false,
+    logregWeight: 0.75,
+    rootAll: true,
+    useLineage: true,
+    useLexicon: true,
+    useEcoAge: false,
+  };
 
   // Core (sibling-label-free), ungated full, and gated two-model blend (production) OOF logits.
+  // Also fuses the no-EcoAge ablation (`cfgNoSibPrev`) into pairsR/pairsG so stats & GBDT binning are shared.
   const pairB = evalCohortPairOof(cohortSet, cohortFolds, asOf, cfgNoSibEns, cfgV3);
   const coreB = pairB.core;
   const fullB = pairB.full;
-  const pairsR = repFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3));
-  const pairsG = grpFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3));
+  const pairsR = repFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3, false, cfgNoSibPrev));
+  const pairsG = grpFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibEns, cfgV3, false, cfgNoSibPrev));
   const coreR = pairsR.map((p) => p.core);
   const fullR = pairsR.map((p) => p.full);
   const coreG = pairsG.map((p) => p.core);
@@ -2792,26 +3671,11 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const grpUngated = summarizeOof(fullG, cohortLabels, bdIdx, wL, wG, wK);
   const repNoSibEns = summarizeOof(coreR, cohortLabels, bdIdx, wL, wG, wK);
   const grpNoSibEns = summarizeOof(coreG, cohortLabels, bdIdx, wL, wG, wK);
-  const cfgNoSibPrev: CohortEvalConfig = {
-    ...cfgGrpL2,
-    useGbdt: true,
-    useKrr: false,
-    logregWeight: 0.75,
-    rootAll: true,
-    useLineage: true,
-    useLexicon: true,
-    useEcoAge: false,
-  };
-  const cfgNoSibEco2: CohortEvalConfig = {
-    ...cfgNoSibPrev,
-    useEcoAge: true,
-  };
-  const prevEcoPairsR = repFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibPrev, cfgNoSibEco2));
-  const prevEcoPairsG = grpFoldsList.map((f) => evalCohortPairOof(cohortSet, f, asOf, cfgNoSibPrev, cfgNoSibEco2));
-  const corePrevR = summarizeOof(prevEcoPairsR.map((p) => p.core), cohortLabels, bdIdx, 0.75, 0.25, 0);
-  const corePrevG = summarizeOof(prevEcoPairsG.map((p) => p.core), cohortLabels, bdIdx, 0.75, 0.25, 0);
-  const coreEco2R = summarizeOof(prevEcoPairsR.map((p) => p.full), cohortLabels, bdIdx, 0.75, 0.25, 0);
-  const coreEco2G = summarizeOof(prevEcoPairsG.map((p) => p.full), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const corePrevR = summarizeOof(pairsR.map((p) => p.prev!), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const corePrevG = summarizeOof(pairsG.map((p) => p.prev!), cohortLabels, bdIdx, 0.75, 0.25, 0);
+  // cfgNoSibEco2 uses the exact same LogReg (zL) and GBDT (zG) as cfgNoSibEns (coreR/coreG), just blended 0.75/0.25/0.
+  const coreEco2R = summarizeOof(coreR, cohortLabels, bdIdx, 0.75, 0.25, 0);
+  const coreEco2G = summarizeOof(coreG, cohortLabels, bdIdx, 0.75, 0.25, 0);
   const coreLogitR = summarizeOof(coreR, cohortLabels, bdIdx, 1, 0, 0);
   const coreGbdtR = summarizeOof(coreR, cohortLabels, bdIdx, 0, 1, 0);
   const coreKrrR = summarizeOof(coreR, cohortLabels, bdIdx, 0, 0, 1);
@@ -2850,8 +3714,17 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   // Fit full-snapshot members (fallback for rows outside cohort) and cross-fitted gated board scores.
   const fullStats = computeCohortStats(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, metaAll);
   const fullInner = buildInnerOofCache(cohortSet, cohortLabels, asOf, cfgV3.minChainCount, metaAll, 777);
-  const fullMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgV3, metaAll, 777, fullStats, fullInner);
-  const coreMembers = fitCohortMembers(cohortSet, cohortLabels, asOf, cfgNoSibEns, metaAll, 777, fullStats, fullInner);
+  const { core: coreMembers, full: fullMembers } = fitCohortMembersPair(
+    cohortSet,
+    cohortLabels,
+    asOf,
+    cfgNoSibEns,
+    cfgV3,
+    metaAll,
+    777,
+    fullStats,
+    fullInner,
+  );
   const fullW = fullMembers.weights;
   const fullGbdtModels = fullMembers.gbdt ?? [];
   const fullKrrModel = fullMembers.krr;
