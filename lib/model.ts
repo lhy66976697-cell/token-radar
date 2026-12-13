@@ -119,6 +119,43 @@ export interface CalibrationDecile {
   obs_pct: number;
 }
 
+export interface DecisionStrategyRow {
+  strategy: string;
+  auc: number;
+  top50_hits: number;
+  d10_hits: number;
+  d10_n: number;
+  top100_hits: number;
+  top200_hits: number;
+  d10_lift: number;
+}
+
+export interface EvCaptureRow {
+  strategy: string;
+  top30_live_hits: number;
+  top50_live_hits: number;
+  top30_mcap_share_pct: number;
+  top50_mcap_share_pct: number;
+}
+
+export interface SensitivityRow {
+  perturbation: string;
+  scope: string;
+  spearman_rho: number;
+  detail: string;
+}
+
+export interface CrossfitOddsDetail {
+  logit: number;
+  p_logreg: number;
+  p_gbdt: number;
+  p_krr: number;
+  odds_low: number;
+  odds_high: number;
+  odds_sd: number;
+  uses_sib_gate: boolean;
+}
+
 export interface ValidationMetrics {
   peer_count: number;
   cohort_count: number;
@@ -181,6 +218,15 @@ export interface ValidationMetrics {
   cohort_insample_rank_rho: number;
   crossfit_folds: number;
   crossfit_partitions: number;
+  decision_cohort_rows: DecisionStrategyRow[];
+  decision_ev_n: number;
+  decision_ev_total_mcap_usd: number;
+  decision_ev_rows: EvCaptureRow[];
+  sensitivity_rows: SensitivityRow[];
+  board_boot_mean_rho: number;
+  board_beta20_min_rho: number;
+  odds_seed_mean_rho: number;
+  odds_family_med_spread_pp: number;
   ablation_decisions: AblationRecord[];
 }
 
@@ -222,8 +268,8 @@ export interface FittedCohortModel {
   gbdt_weight: number;
   krr_weight: number;
   train_slugs: Set<string>;
-  /** Cross-fitted (never saw own label) averaged gated blend logit per cohort slug. */
-  crossfit_logit: Map<string, number>;
+  /** Cross-fitted (never saw own label) gated blend logit + 3-family member probabilities & split SD per cohort slug. */
+  crossfit_detail: Map<string, CrossfitOddsDetail>;
 }
 
 export interface FittedModel {
@@ -318,6 +364,13 @@ export interface BoardRow {
   rank_low: number;
   rank_high: number;
   cohort_token_rate: number;
+  odds_low: number;
+  odds_high: number;
+  odds_logreg: number;
+  odds_gbdt: number;
+  odds_krr: number;
+  odds_sd: number;
+  uses_sib_gate: boolean;
   cohort_weighted_usd: number;
   flags: string[];
   valuation: ValuationBreakdown;
@@ -344,6 +397,13 @@ export interface CompactBoardRow {
   curve_low_usd: number;
   curve_high_usd: number;
   cohort_token_rate: number;
+  odds_low: number;
+  odds_high: number;
+  odds_logreg: number;
+  odds_gbdt: number;
+  odds_krr: number;
+  odds_sd: number;
+  uses_sib_gate: boolean;
   cohort_weighted_usd: number;
   flags: string[];
   cat_mult_at_ref: number;
@@ -2115,11 +2175,16 @@ function crossFitCohortLogits(
   cfgFull: CohortEvalConfig,
   cfgCore: CohortEvalConfig,
   wFull: number,
-): Map<string, number> {
+): Map<string, CrossfitOddsDetail> {
   const n = cohortSet.length;
   const labels = cohortSet.map((p) => (recordsNoToken(p) ? 0 : 1));
   const meta = cohortGlobalMetaOf(cohortSet, asOf);
   const acc = new Float64Array(n);
+  const accL = new Float64Array(n);
+  const accG = new Float64Array(n);
+  const accK = new Float64Array(n);
+  const sibHits = new Int32Array(n);
+  const partProbs: number[][] = Array.from({ length: n }, () => []);
   const [wFL, wFG, wFK] = cfgWeights(cfgFull);
   const [wCL, wCG, wCK] = cfgWeights(cfgCore);
   for (const seed of CROSSFIT_SEEDS) {
@@ -2140,25 +2205,57 @@ function crossFitCohortLogits(
         const r = p.slug.split('-')[0] ?? '';
         const hasSib = r.length >= 4 && (sharedStats.rootStats.get(r)?.n ?? 0) >= 1;
         let z: number;
+        let zL: number;
+        let zG: number;
+        let zK: number;
         if (hasSib && wFull >= 1) {
           const sf = scoreCohortMembers(mFull, p, asOf, cfgFull, false, labels[i]!);
-          z = wFL * sf.zL + wFG * sf.zG + wFK * sf.zK;
+          zL = sf.zL;
+          zG = sf.zG;
+          zK = sf.zK;
+          z = wFL * zL + wFG * zG + wFK * zK;
         } else if (hasSib) {
           const sf = scoreCohortMembers(mFull, p, asOf, cfgFull, false, labels[i]!);
           const sc = scoreCohortMembers(mCore, p, asOf, cfgCore, false, labels[i]!);
+          zL = wFull * sf.zL + (1 - wFull) * sc.zL;
+          zG = wFull * sf.zG + (1 - wFull) * sc.zG;
+          zK = wFull * sf.zK + (1 - wFull) * sc.zK;
           const zF = wFL * sf.zL + wFG * sf.zG + wFK * sf.zK;
           const zC = wCL * sc.zL + wCG * sc.zG + wCK * sc.zK;
           z = wFull * zF + (1 - wFull) * zC;
         } else {
           const sc = scoreCohortMembers(mCore, p, asOf, cfgCore, false, labels[i]!);
-          z = wCL * sc.zL + wCG * sc.zG + wCK * sc.zK;
+          zL = sc.zL;
+          zG = sc.zG;
+          zK = sc.zK;
+          z = wCL * zL + wCG * zG + wCK * zK;
         }
         acc[i] = acc[i]! + z;
+        accL[i] = accL[i]! + zL;
+        accG[i] = accG[i]! + zG;
+        accK[i] = accK[i]! + zK;
+        if (hasSib) sibHits[i] = sibHits[i]! + 1;
+        partProbs[i]!.push(clamp(sigmoid(z), 0.02, 0.98));
       }
     }
   }
-  const out = new Map<string, number>();
-  cohortSet.forEach((p, i) => out.set(p.slug, acc[i]! / CROSSFIT_SEEDS.length));
+  const S = CROSSFIT_SEEDS.length;
+  const out = new Map<string, CrossfitOddsDetail>();
+  cohortSet.forEach((p, i) => {
+    const pL = roundTo(clamp(sigmoid(accL[i]! / S), 0.02, 0.98), 4);
+    const pG = roundTo(clamp(sigmoid(accG[i]! / S), 0.02, 0.98), 4);
+    const pK = roundTo(clamp(sigmoid(accK[i]! / S), 0.02, 0.98), 4);
+    out.set(p.slug, {
+      logit: acc[i]! / S,
+      p_logreg: pL,
+      p_gbdt: pG,
+      p_krr: pK,
+      odds_low: Math.min(pL, pG, pK),
+      odds_high: Math.max(pL, pG, pK),
+      odds_sd: roundTo(sampleStd(partProbs[i]!), 4),
+      uses_sib_gate: sibHits[i]! > S / 2,
+    });
+  });
   return out;
 }
 
@@ -2202,10 +2299,35 @@ function evalLegacyCohortSplit(
   return { auc, brier };
 }
 
-function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: FittedCohortModel, knobs: ModelKnobs): number {
+function predictCohortOddsDetail(
+  p: SnapshotProtocol,
+  asOf: string,
+  model: FittedCohortModel,
+  knobs: ModelKnobs,
+): {
+  rate: number;
+  odds_low: number;
+  odds_high: number;
+  odds_logreg: number;
+  odds_gbdt: number;
+  odds_krr: number;
+  odds_sd: number;
+  uses_sib_gate: boolean;
+} {
   // Cohort rows are served from cross-fitted gated logits (models that never saw the row's own label).
-  const cf = model.crossfit_logit.get(p.slug);
-  if (cf !== undefined) return clamp(sigmoid(cf), 0.02, 0.98);
+  const cf = model.crossfit_detail.get(p.slug);
+  if (cf !== undefined) {
+    return {
+      rate: roundTo(clamp(sigmoid(cf.logit), 0.02, 0.98), 4),
+      odds_low: cf.odds_low,
+      odds_high: cf.odds_high,
+      odds_logreg: cf.p_logreg,
+      odds_gbdt: cf.p_gbdt,
+      odds_krr: cf.p_krr,
+      odds_sd: cf.odds_sd,
+      uses_sib_gate: cf.uses_sib_gate,
+    };
+  }
   const cfgBase: Omit<CohortEvalConfig, 'useSibTok'> = {
     coreLam: knobs.cohort_core_l2_lambda,
     ohLam: knobs.cohort_onehot_l2_lambda,
@@ -2232,17 +2354,39 @@ function predictCohortTokenRate(p: SnapshotProtocol, asOf: string, model: Fitted
     0,
   );
   const zCore = model.logreg_weight * scCore.zL + model.gbdt_weight * scCore.zG + model.krr_weight * scCore.zK;
-  if (!hasSib) return clamp(sigmoid(zCore), 0.02, 0.98);
-  const scFull = scoreCohortMembers(
-    { stats: model.stats, weights: model.weights, gbdt: model.gbdt_models, krr: model.krr_model },
-    p,
-    asOf,
-    { ...cfgBase, useSibTok: true },
-    false,
-    0,
-  );
-  const zFull = model.logreg_weight * scFull.zL + model.gbdt_weight * scFull.zG + model.krr_weight * scFull.zK;
-  return clamp(sigmoid(model.gate_sib_weight * zFull + (1 - model.gate_sib_weight) * zCore), 0.02, 0.98);
+  let zFinal = zCore;
+  let zL = scCore.zL;
+  let zG = scCore.zG;
+  let zK = scCore.zK;
+  if (hasSib) {
+    const scFull = scoreCohortMembers(
+      { stats: model.stats, weights: model.weights, gbdt: model.gbdt_models, krr: model.krr_model },
+      p,
+      asOf,
+      { ...cfgBase, useSibTok: true },
+      false,
+      0,
+    );
+    const zFull = model.logreg_weight * scFull.zL + model.gbdt_weight * scFull.zG + model.krr_weight * scFull.zK;
+    const wf = model.gate_sib_weight;
+    zFinal = wf * zFull + (1 - wf) * zCore;
+    zL = wf * scFull.zL + (1 - wf) * scCore.zL;
+    zG = wf * scFull.zG + (1 - wf) * scCore.zG;
+    zK = wf * scFull.zK + (1 - wf) * scCore.zK;
+  }
+  const pL = roundTo(clamp(sigmoid(zL), 0.02, 0.98), 4);
+  const pG = roundTo(clamp(sigmoid(zG), 0.02, 0.98), 4);
+  const pK = roundTo(clamp(sigmoid(zK), 0.02, 0.98), 4);
+  return {
+    rate: roundTo(clamp(sigmoid(zFinal), 0.02, 0.98), 4),
+    odds_low: Math.min(pL, pG, pK),
+    odds_high: Math.max(pL, pG, pK),
+    odds_logreg: pL,
+    odds_gbdt: pG,
+    odds_krr: pK,
+    odds_sd: 0,
+    uses_sib_gate: hasSib,
+  };
 }
 
 /** Fit the entire empirical valuation, uncertainty, and cohort model directly from the snapshot. */
@@ -2515,6 +2659,133 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const cohortCv4D1 = cohortCalDeciles[0]?.obs_pct ?? 0;
   const cohortCv4D10Lift = globalCohortRate > 0 ? (cohortCv4D10 / 100) / globalCohortRate : 1;
 
+  // Held-out OOF decision-value backtest on all n=702 non-CEX protocols vs naive baselines (zero leakage).
+  const d10N = Math.floor(cohortSet.length / 10);
+  const evalDecisionStrat = (strategy: string, scores: readonly number[]): DecisionStrategyRow => {
+    const ord = scores
+      .map((s, idx) => ({ s, y: cohortLabels[idx]!, idx }))
+      .sort((a, b) => b.s - a.s || a.idx - b.idx);
+    const hits = (k: number): number => {
+      let c = 0;
+      const lim = Math.min(k, ord.length);
+      for (let i = 0; i < lim; i++) c += ord[i]!.y;
+      return c;
+    };
+    const d10H = hits(d10N);
+    return {
+      strategy,
+      auc: roundTo(computeRocAuc(scores, cohortLabels), 3),
+      top50_hits: hits(50),
+      d10_hits: d10H,
+      d10_n: d10N,
+      top100_hits: hits(100),
+      top200_hits: hits(200),
+      d10_lift: roundTo(d10N > 0 && globalCohortRate > 0 ? d10H / d10N / globalCohortRate : 1, 2),
+    };
+  };
+  const decisionCohortRows: DecisionStrategyRow[] = [
+    evalDecisionStrat('Radar 3-Family OOF (Gated)', cohFinalZ),
+    evalDecisionStrat('Radar Core OOF (Unseen Suites)', coreBZ),
+    evalDecisionStrat(
+      'Age-Only (Oldest Listed)',
+      cohortSet.map((p) => ageInDays(asOf, p.listed_at) ?? -1),
+    ),
+    evalDecisionStrat(
+      'TVL-Ranked (Largest TVL)',
+      cohortSet.map((p) => p.tvl_usd),
+    ),
+    {
+      strategy: 'Random Pick (Base Rate)',
+      auc: 0.5,
+      top50_hits: roundTo(50 * globalCohortRate, 1),
+      d10_hits: roundTo(d10N * globalCohortRate, 1),
+      d10_n: d10N,
+      top100_hits: roundTo(100 * globalCohortRate, 1),
+      top200_hits: roundTo(200 * globalCohortRate, 1),
+      d10_lift: 1.0,
+    },
+  ];
+
+  // Held-out Expected-Value capture on n=419 non-CEX protocols with observed MCap (119 live MCap peers + 300 no-token $0).
+  // Live peers use LOOCV valuation predictions + blind-4F OOF odds; no-token rows use peer-only core valuation + blind-4F OOF odds.
+  const looPredBySlug = new Map<string, number>();
+  peers.forEach((p, idx) => looPredBySlug.set(p.slug, looPreds[idx]!));
+  const evPool: { p: SnapshotProtocol; mcap: number; isLive: number; evFull: number; evCore: number; tvl: number; flat: number }[] = [];
+  let evTotalMcap = 0;
+  for (let i = 0; i < cohortSet.length; i++) {
+    const p = cohortSet[i]!;
+    const isNoTok = recordsNoToken(p);
+    const hasMcap = !isNoTok && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0;
+    if (!isNoTok && !hasMcap) continue;
+    const obsMcap = hasMcap ? p.mcap_usd! : 0;
+    evTotalMcap += obsMcap;
+    const valOof = hasMcap ? looPredBySlug.get(p.slug)! : predictFromCore(p, asOf, core, knobs);
+    const pFull = clamp(sigmoid(cohFinalZ[i]!), 0.02, 0.98);
+    const pCore = clamp(sigmoid(coreBZ[i]!), 0.02, 0.98);
+    const ageD = ageInDays(asOf, p.listed_at) ?? 365;
+    const gCl = clamp(p.change_7d ?? 0, -60, 120);
+    const flatVal = Math.max(1, p.tvl_usd * 0.25 * (1 + (gCl / 100) * 0.5) * (0.6 + (Math.min(ageD, 1095) / 1095) * 0.4));
+    evPool.push({ p, mcap: obsMcap, isLive: hasMcap ? 1 : 0, evFull: valOof * pFull, evCore: valOof * pCore, tvl: p.tvl_usd, flat: flatVal });
+  }
+  const evalEvStrat = (strategy: string, scoreOf: (e: (typeof evPool)[number]) => number): EvCaptureRow => {
+    const ord = evPool
+      .map((e, idx) => ({ s: scoreOf(e), e, idx }))
+      .sort((a, b) => b.s - a.s || a.idx - b.idx);
+    const sliceStats = (k: number) => {
+      let hits = 0;
+      let mcap = 0;
+      const lim = Math.min(k, ord.length);
+      for (let i = 0; i < lim; i++) {
+        hits += ord[i]!.e.isLive;
+        mcap += ord[i]!.e.mcap;
+      }
+      return { hits, share: evTotalMcap > 0 ? roundTo((mcap / evTotalMcap) * 100, 1) : 0 };
+    };
+    const s30 = sliceStats(30);
+    const s50 = sliceStats(50);
+    return {
+      strategy,
+      top30_live_hits: s30.hits,
+      top50_live_hits: s50.hits,
+      top30_mcap_share_pct: s30.share,
+      top50_mcap_share_pct: s50.share,
+    };
+  };
+  const decisionEvRows: EvCaptureRow[] = [
+    evalEvStrat('Radar EV (OOF Val × OOF Odds)', (e) => e.evFull),
+    evalEvStrat('Radar Core EV (No Sibling)', (e) => e.evCore),
+    evalEvStrat('TVL-Ranked (Largest TVL)', (e) => e.tvl),
+    evalEvStrat('Flat 0.25x TVL Baseline', (e) => e.flat),
+  ];
+
+  // Cross-seed & 3-family OOF rank stability (computed directly from existing 5x4F runs, zero extra fits).
+  const seedBlends = gatedR.map((o) => blendLogit(o, wL, wG, wK));
+  const seedRhos: number[] = [];
+  for (let a = 0; a < seedBlends.length; a++) {
+    for (let b = a + 1; b < seedBlends.length; b++) {
+      seedRhos.push(spearmanCorrelation(seedBlends[a]!, seedBlends[b]!));
+    }
+  }
+  const oddsSeedMeanRho = seedRhos.length > 0 ? roundTo(seedRhos.reduce((s, v) => s + v, 0) / seedRhos.length, 4) : 1;
+  const famPairLK = roundTo(spearmanCorrelation(gatedB.zL, gatedB.zK), 4);
+  const famPairLG = roundTo(spearmanCorrelation(gatedB.zL, gatedB.zG), 4);
+  const famPairGK = roundTo(spearmanCorrelation(gatedB.zG, gatedB.zK), 4);
+  const famMeanRho = roundTo((famPairLK + famPairLG + famPairGK) / 3, 4);
+  const cohortSensitivityRows: SensitivityRow[] = [
+    {
+      perturbation: 'Odds CV Seed Split Variation (5×4F)',
+      scope: `n=${cohortSet.length} OOF odds`,
+      spearman_rho: oddsSeedMeanRho,
+      detail: `Mean pairwise ρ across 10 seed pairs (min ${roundTo(Math.min(...seedRhos), 3)})`,
+    },
+    {
+      perturbation: '3-Family Cross-Architecture Agreement',
+      scope: `n=${cohortSet.length} OOF odds`,
+      spearman_rho: famMeanRho,
+      detail: `LogReg–KRR ${famPairLK.toFixed(3)} · LogReg–GBDT ${famPairLG.toFixed(3)} · GBDT–KRR ${famPairGK.toFixed(3)}`,
+    },
+  ];
+
   const repFinal = summarizeOof(gatedR, cohortLabels, bdIdx, wL, wG, wK);
   const grpFinal = summarizeOof(gatedG, cohortLabels, bdIdx, wL, wG, wK);
   const repUngated = summarizeOof(fullR, cohortLabels, bdIdx, wL, wG, wK);
@@ -2587,7 +2858,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
   const coreW = coreMembers.weights;
   const coreGbdtModels = coreMembers.gbdt ?? [];
   const coreKrrModel = coreMembers.krr;
-  const crossfitLogit = crossFitCohortLogits(cohortSet, asOf, cfgV3, cfgNoSibEns, COHORT_GATE_SIB_WEIGHT);
+  const crossfitDetail = crossFitCohortLogits(cohortSet, asOf, cfgV3, cfgNoSibEns, COHORT_GATE_SIB_WEIGHT);
   const fullTrainSlugs = new Set(cohortSet.map((p) => p.slug));
 
   // Age-bucket summary table for transparent reporting
@@ -2785,7 +3056,7 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       gbdt_weight: knobs.cohort_gbdt_weight,
       krr_weight: knobs.cohort_krr_weight,
       train_slugs: fullTrainSlugs,
-      crossfit_logit: crossfitLogit,
+      crossfit_detail: crossfitDetail,
     },
     boot_cores: bootCores,
     validation: {
@@ -2850,6 +3121,15 @@ export function fitValuationModel(snapshot: Snapshot, knobs: ModelKnobs = DEFAUL
       cohort_insample_rank_rho: roundTo(avg(rhos), 3),
       crossfit_folds: CROSSFIT_FOLDS,
       crossfit_partitions: CROSSFIT_SEEDS.length,
+      decision_cohort_rows: decisionCohortRows,
+      decision_ev_n: evPool.length,
+      decision_ev_total_mcap_usd: Math.round(evTotalMcap),
+      decision_ev_rows: decisionEvRows,
+      sensitivity_rows: cohortSensitivityRows,
+      board_boot_mean_rho: 1,
+      board_beta20_min_rho: 1,
+      odds_seed_mean_rho: oddsSeedMeanRho,
+      odds_family_med_spread_pp: 0,
       ablation_decisions: ablationDecisions,
     },
   };
@@ -2866,6 +3146,13 @@ export function scoreProtocol(
   value_low_usd: number;
   value_high_usd: number;
   cohort_token_rate: number;
+  odds_low: number;
+  odds_high: number;
+  odds_logreg: number;
+  odds_gbdt: number;
+  odds_krr: number;
+  odds_sd: number;
+  uses_sib_gate: boolean;
   cohort_weighted_usd: number;
   valuation: ValuationBreakdown;
 } {
@@ -2905,7 +3192,8 @@ export function scoreProtocol(
     Math.min(100_000_000_000_000, Math.round(implied * Math.exp(fitted.p90_norm_z * lev))),
   );
 
-  const cohortRate = roundTo(predictCohortTokenRate(protocol, asOf, fitted.cohort_model, k), 4);
+  const oddsInfo = predictCohortOddsDetail(protocol, asOf, fitted.cohort_model, k);
+  const cohortRate = oddsInfo.rate;
   const cohortWeighted = Math.max(1, Math.round(implied * cohortRate));
 
   return {
@@ -2914,6 +3202,13 @@ export function scoreProtocol(
     value_low_usd: valueLow,
     value_high_usd: valueHigh,
     cohort_token_rate: cohortRate,
+    odds_low: oddsInfo.odds_low,
+    odds_high: oddsInfo.odds_high,
+    odds_logreg: oddsInfo.odds_logreg,
+    odds_gbdt: oddsInfo.odds_gbdt,
+    odds_krr: oddsInfo.odds_krr,
+    odds_sd: oddsInfo.odds_sd,
+    uses_sib_gate: oddsInfo.uses_sib_gate,
     cohort_weighted_usd: cohortWeighted,
     valuation: {
       cat_mult_at_ref: roundTo(catMultAtRef, 4),
@@ -3154,14 +3449,27 @@ function primaryActionCopy(
     }
     case 'cdp':
       return `Collateralize $${capital} ${col} on ${name} (${chain}, health >2.0) to mint debt position. Measured: collateral balance-days & mint utilization.`;
-    case 'lending':
-      return `Supply $${capital} ${col} collateral on ${name} (${chain}, health >2.0). Measured: supply/borrow balance-days & pool utilization.`;
+    case 'lending': {
+      const head =
+        p.chains.length >= 4
+          ? `Deposit $${capital} ${col} collateral on ${name} (${chain}, ${p.chains.length}-chain market, health >2.0)`
+          : ageDays !== null && ageDays >= 730
+            ? `Supply $${capital} ${col} into ${pn} established ${chain} lending pool (health >2.0)`
+            : p.tvl_usd >= 35e6
+              ? `Lend $${capital} ${col} in ${pn} liquid ${chain} money market (health >2.0)`
+              : `Collateralize $${capital} ${col} on ${name} (${chain}, health >2.0) for supply credit`;
+      return `${head}. Measured: supply/borrow balance-days & pool utilization.`;
+    }
     case 'dex': {
       const head =
         p.tvl_usd >= 1e8
           ? `LP $${capital} in ${pn} flagship ${chain} major pair; log active range`
           : ageDays !== null && ageDays >= 180
-            ? `LP $${capital} in ${pn} established ${chain} spot pool (major pair)`
+            ? (p.change_7d ?? 0) >= 0
+              ? `Add $${capital} major-pair LP to ${pn} growing ${chain} spot pool`
+              : p.tvl_usd >= 10e6
+                ? `Provide $${capital} deep spot LP on ${pn} mature ${chain} pair`
+                : `LP $${capital} in ${pn} established ${chain} spot pool (major pair)`
             : p.tvl_usd >= 15e6
               ? `Provide $${capital} concentrated LP on ${pn} ${chain} major fee tier`
               : p.tvl_usd >= 8e6
@@ -3581,6 +3889,9 @@ export function buildRadarDataset(
   const nRows = scored.length;
   const bootCurvePreds: number[][] = Array.from({ length: nRows }, () => []);
   const bootRankSamples: number[][] = Array.from({ length: nRows }, () => []);
+  const bootBoardRhos: number[] = [];
+  const bootTop20Hits: number[] = [];
+  const baseRanks = Array.from({ length: nRows }, (_, i) => i + 1);
   for (let b = 0; b < bootCores.length; b++) {
     const bc = bootCores[b]!;
     const vals: { idx: number; val: number; tvl: number; slug: string }[] = new Array(nRows);
@@ -3591,10 +3902,93 @@ export function buildRadarDataset(
       vals[i] = { idx: i, val: pr, tvl: p.tvl_usd, slug: p.slug };
     }
     vals.sort((a, b2) => b2.val - a.val || b2.tvl - a.tvl || cmpCodeUnit(a.slug, b2.slug));
+    const bRanks = new Array<number>(nRows);
+    let t20 = 0;
     for (let r = 0; r < nRows; r++) {
-      bootRankSamples[vals[r]!.idx]!.push(r + 1);
+      const origIdx = vals[r]!.idx;
+      bootRankSamples[origIdx]!.push(r + 1);
+      bRanks[origIdx] = r + 1;
+      if (r < 20 && origIdx < 20) t20 += 1;
     }
+    bootBoardRhos.push(spearmanCorrelation(baseRanks, bRanks));
+    bootTop20Hits.push(t20);
   }
+
+  // Board valuation sensitivity & dropout audit (exact Spearman rho & Top-20 overlap on all nRows board rows).
+  const evalBoardSens = (vals: readonly number[]): { rho: number; top20: number } => {
+    const ord = vals
+      .map((val, idx) => ({ val, idx, tvl: scored[idx]!.protocol.tvl_usd, slug: scored[idx]!.protocol.slug }))
+      .sort((a, b) => b.val - a.val || b.tvl - a.tvl || cmpCodeUnit(a.slug, b.slug));
+    const rArr = new Array<number>(nRows);
+    let top20 = 0;
+    for (let r = 0; r < nRows; r++) {
+      rArr[ord[r]!.idx] = r + 1;
+      if (r < 20 && ord[r]!.idx < 20) top20 += 1;
+    }
+    return { rho: roundTo(spearmanCorrelation(baseRanks, rArr), 4), top20 };
+  };
+  const valWithBeta = (mult: number): number[] => {
+    const bNew = fitted.beta * mult;
+    return scored.map((e) => {
+      const sf = Math.pow(Math.max(1, e.protocol.tvl_usd) / fitted.ref_tvl_usd, bNew - 1);
+      return e.protocol.tvl_usd * e.score.valuation.cat_mult_at_ref * sf * e.score.valuation.growth_mult;
+    });
+  };
+  const sBetaLo = evalBoardSens(valWithBeta(0.8));
+  const sBetaHi = evalBoardSens(valWithBeta(1.2));
+  const fitPeers = snapshot.protocols.filter(
+    (p) => !recordsNoToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+  );
+  const coreKLo = fitPeersCore(fitPeers, { ...knobs, shrinkage_prior: knobs.shrinkage_prior * 0.8 });
+  const coreKHi = fitPeersCore(fitPeers, { ...knobs, shrinkage_prior: knobs.shrinkage_prior * 1.2 });
+  const sKLo = evalBoardSens(scored.map((e) => predictFromCore(e.protocol, snapshot.as_of, coreKLo, knobs)));
+  const sKHi = evalBoardSens(scored.map((e) => predictFromCore(e.protocol, snapshot.as_of, coreKHi, knobs)));
+  const sDrop7d = evalBoardSens(scored.map((e) => e.score.implied_value_usd / Math.max(0.1, e.score.valuation.growth_mult)));
+  const sDropCat = evalBoardSens(
+    scored.map((e) => e.protocol.tvl_usd * fitted.global_mult_at_ref * e.score.valuation.scale_factor * e.score.valuation.growth_mult),
+  );
+  const bootMeanRho = bootBoardRhos.length > 0 ? roundTo(bootBoardRhos.reduce((s, v) => s + v, 0) / bootBoardRhos.length, 4) : 1;
+  const bootMeanT20 = bootTop20Hits.length > 0 ? roundTo(bootTop20Hits.reduce((s, v) => s + v, 0) / bootTop20Hits.length, 1) : 20;
+  const beta20MinRho = Math.min(sBetaLo.rho, sBetaHi.rho);
+  const spreadsPp = scored.map((e) => (e.score.odds_high - e.score.odds_low) * 100);
+  const medSpreadPp = roundTo(median(spreadsPp), 1);
+
+  fitted.validation.board_boot_mean_rho = bootMeanRho;
+  fitted.validation.board_beta20_min_rho = beta20MinRho;
+  fitted.validation.odds_family_med_spread_pp = medSpreadPp;
+  fitted.validation.sensitivity_rows = [
+    {
+      perturbation: 'Scale Elasticity β ±20%',
+      scope: `${nRows} board ranks`,
+      spearman_rho: beta20MinRho,
+      detail: `−20% ρ=${sBetaLo.rho.toFixed(4)} (${sBetaLo.top20}/20 Top-20) · +20% ρ=${sBetaHi.rho.toFixed(4)} (${sBetaHi.top20}/20)`,
+    },
+    {
+      perturbation: 'Category EB Prior k ±20%',
+      scope: `${nRows} board ranks`,
+      spearman_rho: Math.min(sKLo.rho, sKHi.rho),
+      detail: `k×0.8 ρ=${sKLo.rho.toFixed(4)} (${sKLo.top20}/20) · k×1.2 ρ=${sKHi.rho.toFixed(4)} (${sKHi.top20}/20)`,
+    },
+    {
+      perturbation: '7d Momentum Dropout (w=0)',
+      scope: `${nRows} board ranks`,
+      spearman_rho: sDrop7d.rho,
+      detail: `${sDrop7d.top20}/20 Top-20 overlap without 7d multiplier`,
+    },
+    {
+      perturbation: 'Category Multiple Dropout (TVL Curve Only)',
+      scope: `${nRows} board ranks`,
+      spearman_rho: sDropCat.rho,
+      detail: `${sDropCat.top20}/20 Top-20 overlap (shows real category EB differentiation)`,
+    },
+    {
+      perturbation: `Peer Bootstrap Resamples (B=${bootCores.length})`,
+      scope: `${nRows} board ranks`,
+      spearman_rho: bootMeanRho,
+      detail: `Mean Top-20 overlap ${bootMeanT20}/20 across ${bootCores.length} peer resamples`,
+    },
+    ...fitted.validation.sensitivity_rows,
+  ];
 
   const board: BoardRow[] = scored.map((entry, idx) => {
     const p = entry.protocol;
@@ -3633,6 +4027,13 @@ export function buildRadarDataset(
       curve_low_usd: curveLow,
       curve_high_usd: curveHigh,
       cohort_token_rate: entry.score.cohort_token_rate,
+      odds_low: entry.score.odds_low,
+      odds_high: entry.score.odds_high,
+      odds_logreg: entry.score.odds_logreg,
+      odds_gbdt: entry.score.odds_gbdt,
+      odds_krr: entry.score.odds_krr,
+      odds_sd: entry.score.odds_sd,
+      uses_sib_gate: entry.score.uses_sib_gate,
       cohort_weighted_usd: entry.score.cohort_weighted_usd,
       flags,
       valuation: entry.score.valuation,
@@ -3660,6 +4061,13 @@ export function buildRadarDataset(
     curve_low_usd: r.curve_low_usd,
     curve_high_usd: r.curve_high_usd,
     cohort_token_rate: r.cohort_token_rate,
+    odds_low: r.odds_low,
+    odds_high: r.odds_high,
+    odds_logreg: r.odds_logreg,
+    odds_gbdt: r.odds_gbdt,
+    odds_krr: r.odds_krr,
+    odds_sd: r.odds_sd,
+    uses_sib_gate: r.uses_sib_gate,
     cohort_weighted_usd: r.cohort_weighted_usd,
     flags: r.flags,
     cat_mult_at_ref: r.valuation.cat_mult_at_ref,
