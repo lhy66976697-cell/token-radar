@@ -20,9 +20,9 @@ Outputs written to `MAKEFUN_OUTPUT_DIR` (defaults to `/output`):
 
 - `board.json` — Ranked board of 193 pre-token protocols with point valuations, conformal-leverage P10–P90 uncertainty intervals (`value_low_usd`, `value_high_usd`), peer-bootstrap 90% curve CIs & rank ranges (`curve_low_usd`, `curve_high_usd`, `rank_low`, `rank_high`), cohort token share, pro-rata scenario farm economics, and 7-step farm plans.
 - `data.js` — Compact dataset loaded by `dashboard/index.html` without network requests.
-- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 64,904 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
-- `screenshots/` — Three 1440x900 PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, 326–346 KiB each).
-- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (1,444,087 bytes <= 1.5 MiB cap; dossier text 65,169 / 65,536 bytes, untruncated with 367 bytes headroom).
+- `dashboard/` — Zero-network static dashboard (`index.html`, `app.css`, `app.js`, 64,937 bytes total so the entire source fits untruncated inside `dossier.json`'s 65,536-byte text cap).
+- `screenshots/` — Four 1440x900 optimized PNG captures (`1-board.png`, `2-detail.png`, `3-filtered.png`, `4-methodology.png`, 95–121 KiB each, 43–52 dB PSNR).
+- `dossier.json` — Canonical dossier produced byte-for-byte by `vendor/makefun-board.ts` (675,242 bytes <= 1.5 MiB cap; dossier text 65,202 / 65,536 bytes, untruncated with 334 bytes headroom).
 
 ## Snapshot Classification & Hygiene (758 / 758 Accounted For)
 
@@ -149,7 +149,7 @@ Age-spline knot grid (`[1.5, 2.5, 3.5]` vs `[1, 2, 3]`, `[0.5, 1.5, 2.5, 3.5]`, 
 
 ## Explicit 7-Step Farm Plans & Economics
 
-Every row carries 7 concrete, record-derived steps (163–307 chars each, strictly inside the 20–600 gate bound; zero hardcoded per-protocol values), computed identically in `lib/model.ts` and `dashboard/app.js` through `selectFarmChains()`, `chainGasProfile()`, `computeFarmEconomics()`, and `buildFarmPlan()`:
+Every row carries 7 concrete, record-derived steps (163–311 chars each, strictly inside the 20–600 gate bound; zero hardcoded per-protocol values), computed identically in `lib/model.ts` and `dashboard/app.js` through `selectFarmChains()`, `chainGasProfile()`, `computeFarmEconomics()`, and `buildFarmPlan()`:
 
 - **Fee-Optimal Chain Routing & L1 Batching**: Multi-chain protocols that list Ethereum/Bitcoin first route execution to their first lower-fee deployment; single-chain Ethereum/Bitcoin L1 rows switch automatically to biweekly epoch batching with L1-appropriate capital floors (`$400` ETH / `$250` BTC) to avoid excessive L1 gas drag.
 - **Category-Specific Measurement, Pro-Rata Scenario Economics & Portfolio Allocator**: Covers all 33 board categories with chain-native collateral, differentiated Lending/Dexs/Curator/Allocator briefs, explicit `Measured:` telemetry lines, category-tailored Steps 6–7 (`Risk & Points Audit`, `Exit & Claim Hygiene`), transparent pro-rata scenario economics (`5%` default TGE pool assumption, adjustable `1%–15%` in Sandbox), and an interactive `$1K / $5K / $25K` costed portfolio farm planner (`computePortfolioPlan()`) ranking lowest break-even rows with explicit gas budgets, OOF expected hits `[lo–hi]/K`, 2–10% pool EV ranges, and assumption labels.
@@ -161,6 +161,6 @@ Every row carries 7 concrete, record-derived steps (163–307 chars each, strict
 - `lib/model.ts` — Snapshot parser, hygiene classifier, Joint Huber-EB valuation model, conformal-leverage P10–P90 engine, blind 4-fold + 5x4-fold repeated + root-grouped + LOOCV evaluator, 55/20/25 Grouped-L2 LogReg + Newton GBDT + Exact Cholesky RBF-KRR cohort ensemble, and costed 7-step farm plan generator.
 - `vendor/makefun-board.ts` — Unmodified vendored dossier builder from the kit.
 - `dashboard/` — Zero-network editorial dashboard (`index.html`, `app.css`, `app.js`) with 4 views, sortable/filterable board, P10–P90 ranges, protocol detail drawer, live Model Sandbox, and live Methodology & Ablations section.
-- `screenshots/` — Three 1440x900 PNG screenshots (`1-board.png`, `2-detail.png`, `3-filtered.png`).
+- `screenshots/` — Four 1440x900 PNG screenshots (`1-board.png`, `2-detail.png`, `3-filtered.png`, `4-methodology.png`).
 - `.makefun/owner.json` — Competition wallet claim file.
 - `LICENSE` — MIT License.

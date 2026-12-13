@@ -5,7 +5,7 @@
 //   - <out>/board.json        (ranked pre-token board with 7-step farm plans)
 //   - <out>/data.js           (dashboard dataset beside dashboard/)
 //   - <out>/dashboard/*       (static zero-network dashboard)
-//   - <out>/screenshots/*     (3 rendered screenshots)
+//   - <out>/screenshots/*     (4 rendered 1440x900 screenshots)
 //   - <out>/dossier.json      (canonical dossier via vendor/makefun-board.ts)
 //
 // Local invocation:
